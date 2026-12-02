@@ -1033,8 +1033,9 @@ def mint_admin_token(home: Path) -> str:
 
 
 def sign_manifest(body: str, key_file: Path, kid: str) -> str:
-    """Sign ROBOT.md the way the gateway verifies it: Ed25519 over the body,
-    a ROBOT-MD-SIG footer, and the kid resolvable through the RRF stub."""
+    """Sign ROBOT.md the way the gateway verifies it: Ed25519 over the v2
+    context prefix plus the body, a v2 ROBOT-MD-SIG footer, and the kid
+    resolvable through the RRF stub."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -1057,9 +1058,10 @@ def sign_manifest(body: str, key_file: Path, kid: str) -> str:
     # newline produced a signature that verified beautifully in a bare test
     # and failed as `manifest_provenance` on the live gateway: one byte of
     # framing, two honest implementations, no error message that names it.
-    canonical = body.rstrip("\n")
-    sig = base64.b64encode(priv.sign(canonical.encode("utf-8"))).decode()
-    return f"{canonical}\n<!-- ROBOT-MD-SIG kid={kid} sig={sig} -->\n"
+    # castor.manifest.signed_text drops the trailing newlines before signing.
+    from castor.manifest import signed_text
+
+    return signed_text(body, priv, kid)
 
 
 def publish_manifest_key(key_file: Path, kid: str, rrf_dir: Path) -> Path:
