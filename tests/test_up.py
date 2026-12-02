@@ -63,9 +63,11 @@ def test_local_identity_is_marked_local_and_unique():
 # ---------------------------------------------------------------------------
 
 
-GATEWAY_SIG_RE = re.compile(  # copied verbatim from robot-md-gateway
-    r"\n<!--\s*ROBOT-MD-SIG\s+kid=(?P<kid>\S+)\s+sig=(?P<sig>[A-Za-z0-9+/=]+)\s*-->\s*\Z"
+GATEWAY_SIG_RE = re.compile(  # copied verbatim from robot-md-gateway (footer v2)
+    r"\n<!--\s*ROBOT-MD-SIG\s+(?:v=(?P<v>\d+)\s+)?kid=(?P<kid>\S+)"
+    r"\s+sig=(?P<sig>[A-Za-z0-9+/=]+)\s*-->\s*\Z"
 )
+GATEWAY_SIG_CONTEXT = b"robot-md/manifest-signature/v2\n"
 
 
 def test_THEBUG_signature_covers_exactly_what_the_gateway_verifies(tmp_path):
@@ -80,7 +82,8 @@ def test_THEBUG_signature_covers_exactly_what_the_gateway_verifies(tmp_path):
 
     m = GATEWAY_SIG_RE.search(signed)
     assert m, "footer must match the gateway's own regex"
-    verified_body = signed[: m.start()].encode()
+    assert m.group("v") == "2", "the gateway refuses unversioned footers"
+    verified_body = GATEWAY_SIG_CONTEXT + signed[: m.start()].encode()
 
     priv = serialization.load_pem_private_key(key.read_bytes(), password=None)
     priv.public_key().verify(base64.b64decode(m.group("sig")), verified_body)

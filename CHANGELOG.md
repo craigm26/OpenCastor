@@ -9,6 +9,17 @@ Versions switched from date-based (`YYYY.MM.DD.patch`) to SemVer at
 
 ## [Unreleased]
 
+### Changed: ROBOT.md signatures use footer v2
+
+`castor up`, `castor manifest sign` and the capability edits now write
+`<!-- ROBOT-MD-SIG v=2 kid=.. sig=.. -->`, signed over
+`robot-md/manifest-signature/v2\n` plus the body, which is what
+robot-md-gateway 0.5.0a13+ verifies (it refuses the old unversioned footer).
+`castor manifest verify` refuses the old footer too; `castor manifest sign`
+replaces it. Existing robots: run `castor manifest sign` once, then upgrade
+the gateway.
+Requires `robot-md-gateway>=0.5.0a13`.
+
 ### Changed (docs): how the README describes OpenCastor
 
 - The README and `docs/rcan-integration.md` describe OpenCastor as an open-source robot runtime and
