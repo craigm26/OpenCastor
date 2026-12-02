@@ -18,6 +18,7 @@ robot-md-gateway 0.5.0a13+ verifies (it refuses the old unversioned footer).
 `castor manifest verify` refuses the old footer too; `castor manifest sign`
 replaces it. Existing robots: run `castor manifest sign` once, then upgrade
 the gateway.
+Requires `robot-md-gateway>=0.5.0a13`.
 
 ### Changed (docs): how the README describes OpenCastor
 

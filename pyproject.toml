@@ -81,7 +81,7 @@ dependencies = [
     # Gateway Authority enforcement (Plan 6 Track 2 / Plan 7 open-core)
     # 0.5.0a8: the shipper that stops (exit 3) on a cut export, which the
     # RestartPreventExitStatus=3 in castor up's shipper unit is written for.
-    "robot-md-gateway>=0.5.0a8",
+    "robot-md-gateway>=0.5.0a13",
     # The robot saying where it is. HARD dep, not an extra, for the same reason
     # fastapi is one: `castor up` ALWAYS writes <name>-discovery.service, and a
     # host that arrives without zeroconf arrives with a unit that restart-loops
