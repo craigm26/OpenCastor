@@ -25,33 +25,49 @@ line into the existing list, leaving every other byte alone.
 
 from __future__ import annotations
 
-import base64
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-#: The gateway's footer shape, verbatim (robot-md-gateway manifest_provenance).
-#: Footer v2 (robot-md-gateway 0.5.0a13+): `<!-- ROBOT-MD-SIG v=2 kid=.. sig=.. -->`.
-#: The signature covers MANIFEST_SIG_CONTEXT + text[:match.start()] — the body
-#: WITHOUT the newline that precedes the comment (one byte of framing; see
+#: The gateway's footer shapes, verbatim (robot-md-gateway manifest_provenance):
+#:   v3 (pqc-hybrid-v1): `<!-- ROBOT-MD-SIG v=3 kid=.. pq_kid=<8 hex> sig=pqc-hybrid-v1.<ed>.<ml> -->`
+#:   v2 (Ed25519 only, robot-md-gateway 0.5.0a13+): `<!-- ROBOT-MD-SIG v=2 kid=.. sig=.. -->`
+#: Both sign the same bytes: MANIFEST_SIG_CONTEXT + text[:match.start()], the
+#: body WITHOUT the newline that precedes the comment (one byte of framing; see
 #: castor.up's bench note). The context prefix keeps an INVOKE envelope
 #: signature (canonical JSON) from the same key from passing as a manifest
 #: signature. The unversioned footer is still matched, so re-signing replaces
-#: it, but the gateway refuses it.
+#: it, but the gateway refuses it. A hybrid key writes v3; a classical PEM key
+#: still writes v2, which verifies as "classical signature only".
 MANIFEST_SIG_CONTEXT = b"robot-md/manifest-signature/v2\n"
+MANIFEST_SIG_VERSION_HYBRID = "3"
+MANIFEST_SIG_VERSION_CLASSICAL = "2"
 SIG_RE = re.compile(
     r"\n<!--\s*ROBOT-MD-SIG\s+(?:v=(?P<v>\d+)\s+)?kid=(?P<kid>\S+)"
-    r"\s+sig=(?P<sig>[A-Za-z0-9+/=]+)\s*-->\s*\Z"
+    r"(?:\s+pq_kid=(?P<pq_kid>[0-9a-f]{8}))?"
+    r"\s+sig=(?P<sig>[A-Za-z0-9+/=._-]+)\s*-->\s*\Z"
 )
 
 
-def signed_text(body: str, priv, kid: str) -> str:
-    """``body`` with a v2 footer: what every signer here writes. ``priv`` is an
-    Ed25519 private key. The trailing newlines are dropped first, because the
-    gateway verifies the body without the newline before the footer."""
+def signed_text(body: str, signer, kid: str) -> str:
+    """``body`` with a signature footer. ``signer`` is a
+    :class:`castor.crypto.hybrid.HybridSigner` (v3 footer when it has an
+    ML-DSA-65 half, v2 when it is classical) or a bare Ed25519 private key
+    (v2). The trailing newlines are dropped first, because the gateway
+    verifies the body without the newline before the footer."""
+    from castor.crypto.hybrid import HybridSigner
+
+    if not isinstance(signer, HybridSigner):
+        signer = HybridSigner(ed25519=signer)
     canonical = body.rstrip("\n")
-    sig = base64.b64encode(priv.sign(MANIFEST_SIG_CONTEXT + canonical.encode("utf-8"))).decode()
-    return f"{canonical}\n<!-- ROBOT-MD-SIG v=2 kid={kid} sig={sig} -->\n"
+    sig = signer.sign(MANIFEST_SIG_CONTEXT + canonical.encode("utf-8"))
+    if signer.hybrid:
+        return (
+            f"{canonical}\n<!-- ROBOT-MD-SIG v={MANIFEST_SIG_VERSION_HYBRID} kid={kid} "
+            f"pq_kid={signer.pq_kid} sig={sig} -->\n"
+        )
+    return f"{canonical}\n<!-- ROBOT-MD-SIG v={MANIFEST_SIG_VERSION_CLASSICAL} kid={kid} sig={sig} -->\n"
+
 
 
 _CAP_LINE = re.compile(r"^(?P<indent>\s*)-\s*(?P<name>[A-Za-z0-9._-]+)\s*$")
@@ -156,38 +172,84 @@ def sign(path: Path, *, key_file: Path, kid: str) -> None:
     _write_signed(path, Manifest.load(path).body, key_file=key_file, kid=kid)
 
 
-def verify(path: Path, *, pub_pem: bytes) -> tuple[bool, str]:
-    """Check the footer the way the GATEWAY will, against a given verify key."""
-    from cryptography.exceptions import InvalidSignature
+def verify(
+    path: Path,
+    *,
+    pub_pem: bytes,
+    ml_dsa_pub: bytes | None = None,
+    require_pq: bool = False,
+) -> tuple[bool, str]:
+    """Check the footer the way the GATEWAY will, against the signer's keys.
+
+    ``pub_pem`` is the Ed25519 verify key; ``ml_dsa_pub`` the raw ML-DSA-65
+    key on record for the same kid, or None when there is none. A v3 footer
+    needs both halves to verify. A v2 footer verifies as "classical signature
+    only", unless the signer has an ML-DSA-65 key on record (refused: no
+    downgrade) or ``require_pq`` is set.
+    """
     from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from castor.crypto.hybrid import (
+        CLASSICAL_ONLY,
+        ED25519_ALG,
+        PQC_HYBRID_ALG,
+        verify_detached,
+    )
 
     text = path.read_text()
     m = SIG_RE.search(text)
     if m is None:
         return False, "no ROBOT-MD-SIG footer"
-    if m.group("v") != "2":
-        return False, "legacy ROBOT-MD-SIG footer (no v=2); re-sign with `castor manifest sign`"
+    version = m.group("v")
+    if version is None:
+        return False, "legacy ROBOT-MD-SIG footer (no v=); re-sign with `castor manifest sign`"
+    if version == MANIFEST_SIG_VERSION_HYBRID:
+        if m.group("pq_kid") is None:
+            return False, "v=3 footer carries no pq_kid"
+        alg = PQC_HYBRID_ALG
+    elif version == MANIFEST_SIG_VERSION_CLASSICAL:
+        if m.group("pq_kid") is not None or m.group("sig").startswith(PQC_HYBRID_ALG):
+            return False, "v=2 footer carries a hybrid signature"
+        alg = ED25519_ALG
+    else:
+        return False, f"unknown ROBOT-MD-SIG footer version v={version}"
     try:
         pub = serialization.load_pem_public_key(pub_pem)
-        pub.verify(
-            base64.b64decode(m.group("sig")),
-            MANIFEST_SIG_CONTEXT + text[: m.start()].encode("utf-8"),
-        )
-    except InvalidSignature:
-        return False, "signature did not verify against the body"
     except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
-    return True, f"ok (kid {m.group('kid')})"
+    if not isinstance(pub, Ed25519PublicKey):
+        return False, "public key is not Ed25519"
+    checked = verify_detached(
+        alg=alg,
+        value=m.group("sig"),
+        message=MANIFEST_SIG_CONTEXT + text[: m.start()].encode("utf-8"),
+        ed25519_pub=pub,
+        ml_dsa_pub=ml_dsa_pub,
+        pq_kid=m.group("pq_kid"),
+        require_pq=require_pq,
+        legacy_b64_validate=False,
+    )
+    if not checked.ok:
+        if checked.reason == "signature did not verify":
+            return False, "signature did not verify against the body"
+        return False, checked.reason
+    if checked.profile == PQC_HYBRID_ALG:
+        return True, (
+            f"ok (kid {m.group('kid')}, pq_kid {m.group('pq_kid')}): signed with "
+            "ML-DSA-65 (FIPS 204) and Ed25519; both verified"
+        )
+    return True, f"ok (kid {m.group('kid')}; {CLASSICAL_ONLY})"
 
 
 def _write_signed(path: Path, body: str, *, key_file: Path, kid: str | None) -> None:
-    from cryptography.hazmat.primitives import serialization
+    from castor.crypto.hybrid import load_signer
 
     if kid is None:
         raise ValueError("no kid: the manifest was never signed and none was given")
-    priv = serialization.load_pem_private_key(key_file.read_bytes(), password=None)
+    signer = load_signer(key_file)
     # Atomic-ish: a crash mid-write must not leave a half manifest where a
     # gateway restart would read it.
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(signed_text(body, priv, kid))
+    tmp.write_text(signed_text(body, signer, kid))
     tmp.replace(path)

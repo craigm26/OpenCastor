@@ -1070,16 +1070,21 @@ class DriveSignerUnavailable(RuntimeError):
 
 
 def drive_signer() -> tuple[str, Any] | None:
-    """``(kid, Ed25519 private key)`` the drive check signs with, or None.
+    """``(kid, HybridSigner)`` the drive check signs with, or None.
 
     WHY THE CHECK SIGNS. A gateway that enforces envelope signatures
     (``ROBOT_MD_REQUIRE_ENVELOPE_SIGNATURE``) checks the signature BEFORE the
     tool, so an unsigned status.report gets a signed 403, the check reads
     "unknown", ``drive_aware`` falls to false, and the console quietly stops
     refusing chat while the car moves. The recipe is the gateway's own
-    (`robot_md_gateway.cert.envelope.sign_envelope`: Ed25519 over the rcan
+    (`robot_md_gateway.cert.envelope.sign_envelope`, mirrored in
+    `castor.crypto.hybrid.sign_envelope`: a detached signature over the rcan
     canonical JSON of the whole envelope, ``envelope_signature`` excluded), the
-    same one a rover runtime signs its own requests with. The public half has
+    same one a rover runtime signs its own requests with. A hybrid key file
+    (Ed25519 + ML-DSA-65) signs ``alg: pqc-hybrid-v1``; a PEM signs
+    ``alg: Ed25519``. Once the kid's record has an ML-DSA-65 key, a gateway
+    with hybrid checks refuses the Ed25519-only form, so a console whose key
+    gained an ML-DSA half must be pointed at the hybrid key file. The public half has
     to be where the gateway resolves kids (its RRF stub). The key names this
     console, not a person, and changes nothing about what the read bearer may do.
 
@@ -1087,7 +1092,7 @@ def drive_signer() -> tuple[str, Any] | None:
     set: the check goes out unsigned, as it always has.
 
     FAIL CLOSED. Either one set means signing was asked for, and then a missing
-    partner, an unreadable file or a key that is not Ed25519 raises
+    partner, an unreadable file or a key that is neither raises
     `DriveSignerUnavailable`. The caller then sends nothing, never an unsigned
     check in its place: an unsigned check that happens to pass today is the one
     that stops passing the day enforcement is switched on. The message names the
@@ -1104,23 +1109,21 @@ def drive_signer() -> tuple[str, Any] | None:
         raise DriveSignerUnavailable(
             f"{missing} is not set, and signing needs it as well as {present}"
         )
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from castor.crypto.hybrid import load_signer_bytes
 
     try:
-        key = serialization.load_pem_private_key(
-            Path(path).expanduser().read_bytes(), password=None
-        )
+        raw = Path(path).expanduser().read_bytes()
     except Exception as exc:  # noqa: BLE001 - reported by type; never the file's bytes
         raise DriveSignerUnavailable(
             f"cannot load the signing key {path} ({type(exc).__name__})"
         ) from None
-    if not isinstance(key, Ed25519PrivateKey):
+    try:
+        signer = load_signer_bytes(raw)
+    except Exception:  # noqa: BLE001 - never the file's bytes
         raise DriveSignerUnavailable(
-            f"{path} is not an Ed25519 key; the gateway verifies envelope signatures "
-            "as Ed25519 only"
-        )
-    return kid, key
+            f"{path} is not an Ed25519 PEM key or a pqc-hybrid-v1 key file (Ed25519 + ML-DSA-65)"
+        ) from None
+    return kid, signer
 
 
 def drive_signing_startup_line() -> str | None:
@@ -1137,10 +1140,13 @@ def drive_signing_startup_line() -> str | None:
             f"ERROR: the drive check will NOT be sent: {exc}. It is never sent unsigned "
             "in its place, so drive_aware is false and chat is NOT refused while the "
             f"robot moves until {SIGNING_KEY_ENV} and {SIGNING_KID_ENV} name a "
-            "readable Ed25519 key."
+            "readable key (pqc-hybrid-v1 key file, or Ed25519 PEM)."
         )
     if signer is not None:
-        return f"drive check: signed as {signer[0]}"
+        kid, hs = signer
+        if hs.hybrid:
+            return f"drive check: signed as {kid} (pqc-hybrid-v1, pq_kid {hs.pq_kid})"
+        return f"drive check: signed as {kid} (Ed25519 only, classical signature only)"
     if drive_guard_configured():
         return (
             f"drive check: unsigned ({SIGNING_KEY_ENV} and {SIGNING_KID_ENV} are not set); "
@@ -1227,7 +1233,7 @@ def _probe_drive_state() -> dict:
     if signer is not None:
         kid, key = signer
         try:
-            from robot_md_gateway.cert.envelope import sign_envelope
+            from castor.crypto.hybrid import sign_envelope
 
             sign_envelope(key, invoke, kid)
         except Exception as exc:  # noqa: BLE001 - fail closed, see drive_signer

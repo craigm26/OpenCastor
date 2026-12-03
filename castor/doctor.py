@@ -158,6 +158,48 @@ def _check_signing_key() -> CheckResult:
     )
 
 
+def _check_attestation_key_profile(robot_home: Path | None = None) -> CheckResult:
+    """Is the gateway attestation key pqc-hybrid-v1, or Ed25519 only?
+
+    Reads the key `castor up` / `castor pair` wired (ROBOT_MD_ATTESTATION_KEY_FILE,
+    else the robot home's keys). Never prints key bytes.
+    """
+    name = "Attestation key (receipts)"
+    env_path = os.environ.get("ROBOT_MD_ATTESTATION_KEY_FILE", "").strip()
+    home = robot_home or Path(os.environ.get("ROBOT_HOME", "") or Path.home() / "robot")
+    candidates = (
+        [Path(env_path).expanduser()]
+        if env_path
+        else [
+            home / "keys" / "attestation-signing.json",
+            home / "keys" / "attestation-ed25519-private.pem",
+        ]
+    )
+    key = next((c for c in candidates if c.is_file()), None)
+    if key is None:
+        return CheckResult(name, "ok", "no attestation key configured")
+    try:
+        from castor.crypto.hybrid import load_signer
+
+        signer = load_signer(key)
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(name, "warn", f"{key}: unreadable ({type(exc).__name__})")
+    if signer.hybrid:
+        return CheckResult(
+            name, "ok", f"pqc-hybrid-v1 (ML-DSA-65 and Ed25519), pq_kid {signer.pq_kid}"
+        )
+    return CheckResult(
+        name,
+        "warn",
+        f"{key}: Ed25519 only (classical signature only)",
+        fix=(
+            f"castor keygen --add-pq {key} --out <new>.json keeps the Ed25519 key and adds "
+            "ML-DSA-65; publish the ML-DSA-65 public key where the kid resolves, then point "
+            "ROBOT_MD_ATTESTATION_KEY_FILE at the new file"
+        ),
+    )
+
+
 def _check_pq_signing_key() -> CheckResult:
     """RCAN v2.2 — ML-DSA-65 post-quantum signing key (FIPS 204)."""
     import os
@@ -429,6 +471,7 @@ def run_doctor(full: bool = False) -> DoctorReport:
     add(_check_opencastor_dir())
     add(_check_signing_key())
     add(_check_pq_signing_key())
+    add(_check_attestation_key_profile())
 
     # Core deps
     for pkg in ["anthropic", "openai", "httpx", "yaml", "rich", "zeroconf"]:
