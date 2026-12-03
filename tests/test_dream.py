@@ -314,6 +314,26 @@ def test_a_key_is_checked_then_saved_and_never_comes_back(duck, fake):
     assert robotd.lines == []  # nothing dream.* ever reaches robotd
 
 
+def test_the_next_dream_line_sent_on_an_answer_is_never_refused_busy(duck, fake, monkeypatch):
+    # The worker used to send its answer and only then free the one-at-a-time
+    # slot, so a client that wrote its next dream.* line the moment it read the
+    # answer could be told "still waiting" about a request already answered.
+    # It showed up as this file's key test failing now and then on a loaded
+    # host. Holding the bookkeeping open makes that window wide, every time.
+    real_done = bridge.Runs.done
+
+    def slow_done(self, run):
+        time.sleep(0.3)
+        return real_done(self, run)
+
+    monkeypatch.setattr(bridge.Runs, "done", slow_done)
+    _, connect = duck
+    client, _ = connect()
+    first = _call(client, "dream.status")
+    second = _call(client, "dream.status", rpc_id=2)
+    assert "result" in first and "result" in second, second
+
+
 def test_an_act_answers_the_chunk_and_moves_nothing(duck, fake):
     robotd, connect = duck
     dream.save_key(GOOD)

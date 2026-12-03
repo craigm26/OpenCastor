@@ -1110,6 +1110,7 @@ class Relay:
         run = self.runs.add(BridgeRun("dream.act"))
 
         def work() -> None:
+            answer = None
             try:
                 answer = self.dream.handle(line, self.dream_state)
                 with run.lock:
@@ -1118,13 +1119,20 @@ class Relay:
                 if stopped:
                     DreamVerbs._end(self.dream_state)
                     answer = _stopped_reply(line)
-                if self.running:
-                    self._to_client(answer)
             except OSError:
-                pass
+                answer = None
             finally:
+                # FREE THE SLOT BEFORE THE ANSWER LEAVES. A client may send its
+                # next dream.* line the moment it reads this one; released after
+                # the send, that line raced this thread and was refused "one at
+                # a time" for a request that had already been answered.
                 self.runs.done(run)
                 self.dream_busy.release()
+            if answer is not None and self.running:
+                try:
+                    self._to_client(answer)
+                except OSError:
+                    pass
 
         threading.Thread(target=work, daemon=True).start()
 
