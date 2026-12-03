@@ -69,7 +69,6 @@ def signed_text(body: str, signer, kid: str) -> str:
     return f"{canonical}\n<!-- ROBOT-MD-SIG v={MANIFEST_SIG_VERSION_CLASSICAL} kid={kid} sig={sig} -->\n"
 
 
-
 _CAP_LINE = re.compile(r"^(?P<indent>\s*)-\s*(?P<name>[A-Za-z0-9._-]+)\s*$")
 
 

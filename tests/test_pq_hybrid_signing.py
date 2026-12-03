@@ -11,6 +11,7 @@ reads a real robot's key files.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -478,6 +479,96 @@ def test_pairing_generates_a_hybrid_identity_and_reuses_it(tmp_path):
         attest_pq_kid=ident.pq_kid,
     )
     assert payload["attest_pq_kid"] == ident.pq_kid
+    assert "attest_pq_sha256" not in payload, "only rides when the caller passes it"
+    assert ident.pq_pub_sha256 == hashlib.sha256(ml_pub).hexdigest()
+    assert again.pq_pub_sha256 == ident.pq_pub_sha256, "stable when the key is reused"
+
+
+def test_pair_qr_pins_the_full_ml_dsa_key_hash(tmp_path):
+    """attest_pq_kid is 32 bits: a source answering the app's key fetch could grind
+    ~2^32 ML-DSA-65 keypairs to match it. The QR also carries the full SHA-256 of
+    the raw public key (robot-md-gateway's pq_pub_sha256), so a ground key with a
+    colliding pq_kid is still told apart."""
+    from castor import pairing
+
+    manifest = tmp_path / "ROBOT.md"
+    manifest.write_text(BODY)
+    key = tmp_path / "attn" / "gateway-attestation.json"
+    key.parent.mkdir()
+    s = h.generate_key_file(key)
+    result = pairing.run_pair(
+        manifest_path=manifest,
+        gateway_url="http://192.168.1.50:8080",
+        bearer="tok-actuate",
+        rrn="RRN-000000000011",
+        key_file=key,
+        env_file=tmp_path / "gw.env",
+        for_link=True,
+    )
+    payload = result.payload
+    digest = payload["attest_pq_sha256"]
+    assert digest == hashlib.sha256(s.ml_dsa_public).hexdigest()
+    assert len(digest) == 64 and digest == digest.lower()
+    assert payload["attest_pq_kid"] == s.pq_kid == digest[:8]
+    # What the app does with a fetched key: accept it only on a full-hash match.
+    ground = bytes(len(s.ml_dsa_public))  # stands in for a key whose pq_kid collides
+    assert hashlib.sha256(ground).hexdigest() != digest
+    # The link the camera resolves still fits the scan budget, and decodes back.
+    link = pairing.pair_link(payload)
+    assert len(link.encode()) <= pairing.PAIR_QR_BYTE_BUDGET
+    assert pairing.decode_pair_link(link)["attest_pq_sha256"] == digest
+
+
+def test_classical_pairing_carries_no_pq_fields(tmp_path):
+    from castor import pairing
+
+    manifest = tmp_path / "ROBOT.md"
+    manifest.write_text(BODY)
+    key = tmp_path / "gw.pem"
+    _pem_key(key)
+    result = pairing.run_pair(
+        manifest_path=manifest,
+        gateway_url="http://192.168.1.50:8080",
+        bearer="tok",
+        rrn="RRN-000000000011",
+        key_file=key,
+        env_file=tmp_path / "gw.env",
+    )
+    assert result.identity.pq_pub_sha256 is None
+    assert "attest_pq_kid" not in result.payload and "attest_pq_sha256" not in result.payload
+
+
+def test_pq_fields_still_leave_a_rich_surface_qr_scannable():
+    """64 more hex characters come out of the capability surface's budget, never
+    out of scannability: a fat surface is trimmed and the link stays in budget."""
+    from castor import pairing
+
+    fat = {
+        "capabilities": ["arm.pick", "arm.place"],
+        "software_stop": True,
+        "contracts": {
+            f"arm.step{i}": {"args": {f"arg{j}": {"kind": "float"} for j in range(20)}}
+            for i in range(30)
+        },
+    }
+    payload = pairing.build_pair_payload(
+        gateway_url="http://192.168.1.50:8080",
+        bearer="rmg_live_actuate_x",
+        manifest_path="/home/pi/rover/ROBOT.md",
+        rrn="RRN-000000000012",
+        estop_url="http://192.168.1.50:8082/api/stop",
+        attest_kid="gw-0123456789ab",
+        attest_pub="MCowBQYDK2VwAyEA" + "A" * 44,
+        attest_pq_kid="0123abcd",
+        attest_pq_sha256="0123abcd" + "e" * 56,
+        console_url="http://192.168.1.50:8082",
+        console_token="rmg_view_y",
+        capability_surface=fat,
+        for_link=True,
+    )
+    assert payload["attest_pq_sha256"].startswith("0123abcd")
+    assert payload["capability_surface"]["capabilities"] == ["arm.pick", "arm.place"]
+    assert len(pairing.pair_link(payload).encode()) <= pairing.PAIR_QR_BYTE_BUDGET
 
 
 def test_pairing_reuses_a_legacy_pem_identity_unchanged(tmp_path):
