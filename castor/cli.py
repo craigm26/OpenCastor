@@ -1526,8 +1526,7 @@ def cmd_node(args) -> None:
 
 
 def cmd_register(args) -> None:
-    """Register this robot with rcan.dev and get a globally unique RRN."""
-    import os
+    """Register this robot with RRF and get a globally unique RRN."""
     import sys
 
     # Load config
@@ -1569,12 +1568,6 @@ def cmd_register(args) -> None:
     model = args.model or meta.get("model") or ""
     version = args.version or meta.get("version") or meta.get("firmware_version") or "v1"
     device_id = args.device_id or meta.get("robot_uuid", "")[:8] or "unit-001"
-    api_key = (
-        args.api_key
-        or os.environ.get("RCAN_API_KEY")
-        or os.environ.get("OPENCASTOR_RCAN_KEY")
-        or ""
-    )
 
     if not manufacturer:
         manufacturer = input("Manufacturer / org name [opencastor]: ").strip() or "opencastor"
@@ -1591,32 +1584,6 @@ def cmd_register(args) -> None:
         if ans not in ("y", "yes"):
             sys.exit(0)
 
-    if not api_key:
-        print("\n🔑 No RCAN API key found.")
-        print("   Get a free key at: https://rcan.dev/register")
-        print("   Or set: export RCAN_API_KEY=<your-key>\n")
-        api_key = input("Paste API key (Enter to open browser instead): ").strip()
-        if not api_key:
-            try:
-                import urllib.parse
-
-                params = urllib.parse.urlencode(
-                    {
-                        "manufacturer": manufacturer,
-                        "model": model,
-                        "version": version,
-                        "source": "castor-cli",
-                    }
-                )
-                url = f"https://robotregistryfoundation.org/registry/register?{params}"
-                import webbrowser
-
-                webbrowser.open(url)
-                print(f"\n   Opened: {url}")
-            except Exception:
-                print("\n   Register at: https://robotregistryfoundation.org/registry")
-            sys.exit(0)
-
     # SDK compat pre-registration check
     from castor.rcan.sdk_compat import validate_before_register
 
@@ -1631,30 +1598,17 @@ def cmd_register(args) -> None:
         )
         sys.exit(1)
 
-    # Register
-    print(
-        f"\n📡 Registering {manufacturer}/{model} {version} with rcan.dev...", end=" ", flush=True
-    )
+    # Register at RRF, signed with this robot's identity (rcan>=3.8; no API key)
+    print(f"\n📡 Registering {manufacturer}/{model} {version} with RRF...", end=" ", flush=True)
     try:
-        import asyncio
+        from castor.rcan3.registration import register_with_rrf
 
-        from rcan.registry import RegistryClient
-
-        async def _register():
-            async with RegistryClient(api_key=api_key) as client:
-                return await client.register(
-                    manufacturer=manufacturer,
-                    model=model,
-                    version=version,
-                    device_id=device_id,
-                    metadata={
-                        "robot_name": meta.get("robot_name", model),
-                        "rcan_version": "3.0",
-                        "opencastor": True,
-                    },
-                )
-
-        result = asyncio.run(_register())
+        result = register_with_rrf(
+            name=meta.get("robot_name") or device_id,
+            manufacturer=manufacturer,
+            model=model,
+            firmware_version=version,
+        )
         rrn = result.get("rrn", "")
 
         if rrn:
@@ -1671,15 +1625,6 @@ def cmd_register(args) -> None:
             with open(args.config, "w") as f:
                 yaml.dump(config, f, sort_keys=False, default_flow_style=False)
             print(f"   ✓ RRN written to {args.config}")
-
-            # Save API key for future use
-            try:
-                from castor.wizard import _write_env_var
-
-                _write_env_var("RCAN_API_KEY", api_key)
-                print("   ✓ API key saved to ~/.opencastor/env")
-            except Exception:
-                pass
         else:
             print("⚠️  Unexpected response — no RRN returned")
             sys.exit(1)
@@ -9056,13 +9001,15 @@ def main() -> None:
     # castor register
     p_register = sub.add_parser(
         "register",
-        help="Register your robot with rcan.dev and get a globally unique RRN",
+        help="Register your robot with RRF and get a globally unique RRN",
         epilog="Example: castor register --config bob.rcan.yaml",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_register.add_argument("--config", default="robot.rcan.yaml", help="RCAN config file")
     p_register.add_argument(
-        "--api-key", default=None, help="rcan.dev API key (or set RCAN_API_KEY env var)"
+        "--api-key",
+        default=None,
+        help="Ignored: RRF registration is signed with the robot's keys (kept for old scripts)",
     )
     p_register.add_argument("--manufacturer", default=None, help="Override manufacturer slug")
     p_register.add_argument("--model", default=None, help="Override model slug")
