@@ -38,16 +38,16 @@ test-only integration. Production wiring of `make_app(...)` into
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 from fastapi.testclient import TestClient
-
 from robot_md_gateway.cert import report as cert_report
 from robot_md_gateway.cert.policy import ToolAllowlist
 from robot_md_gateway.receiver import make_app
 
-FIXTURES = Path(__file__).parent.parent / "fixtures" / "manifests"
+from ._signed_manifests import signed_manifest_dir
+
+# Signed at test time with a fresh key: footer v2 (see _signed_manifests).
+FIXTURES = signed_manifest_dir()
 
 # Same bearer/tier convention as the sibling Track 2 parity files
 # (test_track_2_parity.py, ..._envelope_verification.py, ..._gates_envelope.py,
