@@ -62,7 +62,7 @@ dependencies = [
     "httpx>=0.26.0",
     "python-multipart>=0.0.7",
     # Post-Quantum Cryptography
-    "cryptography>=42.0.0",
+    "cryptography>=50",  # ML-DSA-65 (hazmat.primitives.asymmetric.mldsa) for pqc-hybrid-v1
     "dilithium-py>=1.0.0",
     # The Hub (Model Discovery & Inference)
     "huggingface-hub>=0.25.0",

@@ -496,7 +496,7 @@ def unit_files(plan: UpPlan, *, python: str, gateway_bin: str) -> dict[str, str]
     home, name = plan.home, plan.name
     units = {}
     units[f"{name}-gateway.service"] = f"""[Unit]
-Description=robot-md-gateway for {name} — /v1/invoke with Ed25519-signed receipts
+Description=robot-md-gateway for {name} — /v1/invoke with signed receipts
 After=network-online.target
 
 [Service]
@@ -1032,26 +1032,43 @@ def mint_admin_token(home: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: Key file names under <home>/keys. A robot set up before pqc-hybrid-v1 has the
+#: classical PEMs and keeps them (reuse, never rotate); a new robot gets the
+#: hybrid JSON key files when the installed gateway reads them.
+MANIFEST_KEY_HYBRID = "manifest-signing.json"
+MANIFEST_KEY_LEGACY = "manifest-ed25519-private.pem"
+ATTEST_KEY_HYBRID = "attestation-signing.json"
+ATTEST_KEY_LEGACY = "attestation-ed25519-private.pem"
+
+
+def manifest_key_path(home: Path, *, hybrid: bool | None = None) -> Path:
+    """The manifest key `castor up` / `castor manifest` sign with."""
+    from castor.crypto.hybrid import pick_key_file
+
+    keys = home / "keys"
+    return pick_key_file(keys / MANIFEST_KEY_HYBRID, keys / MANIFEST_KEY_LEGACY, hybrid=hybrid)
+
+
+def attestation_key_path(home: Path, *, hybrid: bool | None = None) -> Path:
+    """The gateway attestation key `castor up` wires into the gateway's env."""
+    from castor.crypto.hybrid import pick_key_file
+
+    keys = home / "keys"
+    return pick_key_file(keys / ATTEST_KEY_HYBRID, keys / ATTEST_KEY_LEGACY, hybrid=hybrid)
+
+
 def sign_manifest(body: str, key_file: Path, kid: str) -> str:
-    """Sign ROBOT.md the way the gateway verifies it: Ed25519 over the v2
-    context prefix plus the body, a v2 ROBOT-MD-SIG footer, and the kid
-    resolvable through the RRF stub."""
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    """Sign ROBOT.md the way the gateway verifies it: over the v2 context prefix
+    plus the body, with a v3 footer (pqc-hybrid-v1: ML-DSA-65 and Ed25519) for a
+    hybrid key file or a v2 footer (Ed25519 only) for a PEM, and the kid
+    resolvable through the RRF stub. A missing key file is created in the
+    format its name says (``.json`` hybrid, anything else PEM)."""
+    from castor.crypto.hybrid import load_signer, write_new_key
 
     if key_file.exists():
-        priv = serialization.load_pem_private_key(key_file.read_bytes(), password=None)
+        signer = load_signer(key_file)
     else:
-        priv = Ed25519PrivateKey.generate()
-        key_file.parent.mkdir(parents=True, exist_ok=True)
-        key_file.write_bytes(
-            priv.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption(),
-            )
-        )
-        key_file.chmod(0o600)
+        signer = write_new_key(key_file, hybrid=key_file.suffix == ".json")
     # SIGN EXACTLY THE BYTES THE GATEWAY WILL VERIFY. Its footer regex starts
     # at the newline BEFORE the comment, and it verifies text[:match.start()] —
     # i.e. the body WITHOUT that final newline. Signing the body with the
@@ -1061,26 +1078,26 @@ def sign_manifest(body: str, key_file: Path, kid: str) -> str:
     # castor.manifest.signed_text drops the trailing newlines before signing.
     from castor.manifest import signed_text
 
-    return signed_text(body, priv, kid)
+    return signed_text(body, signer, kid)
 
 
 def publish_manifest_key(key_file: Path, kid: str, rrf_dir: Path) -> Path:
-    """Drop the verify key where the stub serves it."""
-    from cryptography.hazmat.primitives import serialization
+    """Drop the verify key(s) where the stub serves them: ``<kid>.pem`` (the
+    Ed25519 half) and, for a hybrid key, ``<kid>.ml-dsa-65.pub``."""
+    import base64
 
-    priv = serialization.load_pem_private_key(key_file.read_bytes(), password=None)
-    pub_pem = priv.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM, format=serialization.PublicFormat.SubjectPublicKeyInfo
-    )
+    from castor.crypto.hybrid import load_signer
+    from castor.rrf_stub import ml_dsa_pub_path
+
+    signer = load_signer(key_file)
     rrf_dir.mkdir(parents=True, exist_ok=True)
     out = rrf_dir / f"{kid}.pem"
-    out.write_bytes(pub_pem)
+    out.write_bytes(signer.public_pem())
+    if signer.hybrid:
+        ml_dsa_pub_path(rrf_dir, kid).write_text(
+            base64.b64encode(signer.ml_dsa_public).decode() + "\n"
+        )
     return out
-
-
-# ---------------------------------------------------------------------------
-# Orchestrator
-# ---------------------------------------------------------------------------
 
 
 def _stdin_is_a_terminal() -> bool:
@@ -1261,7 +1278,7 @@ def run_up(
     (home / "keys" / "rrf").mkdir(parents=True, exist_ok=True)
 
     manifest_kid = f"{name}-manifest"
-    manifest_key = home / "keys" / "manifest-ed25519-private.pem"
+    manifest_key = manifest_key_path(home)
     body = render("ROBOT.md.tmpl", plan)
     (home / "ROBOT.md").write_text(sign_manifest(body, manifest_key, manifest_kid))
     _say(f"ROBOT.md written and signed (kid {manifest_kid})", started)
@@ -1392,8 +1409,10 @@ def run_up(
 
     from castor.pairing import generate_attestation_identity, set_env_var
 
-    attest_key = home / "keys" / "attestation-ed25519-private.pem"
-    identity = generate_attestation_identity(attest_key, kid=f"{name}-gw-attest")
+    attest_key = attestation_key_path(home)
+    identity = generate_attestation_identity(
+        attest_key, kid=f"{name}-gw-attest", hybrid=attest_key.suffix == ".json"
+    )
     env_file = home / "gateway-attestation.env"
     set_env_var(env_file, "ROBOT_MD_ATTESTATION_KEY_FILE", str(identity.key_file))
     set_env_var(env_file, "ROBOT_MD_ATTESTATION_KID", identity.kid)
@@ -1510,6 +1529,8 @@ def run_up(
         console_token=console_token,
         attest_kid=identity.kid,
         attest_pub=base64.b64encode(_spki_der(identity.pub_file)).decode(),
+        attest_pq_kid=identity.pq_kid,
+        attest_pq_sha256=identity.pq_pub_sha256,
         capability_surface=capability_surface_from_manifest(home / "ROBOT.md"),
         for_link=link,
     )
