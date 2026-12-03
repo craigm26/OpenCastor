@@ -7,7 +7,7 @@ sit between those two facts:
 * :mod:`castor.bench.sacpaint.calibration` turns canvas metres into arm-base
   millimetres through a transform taught from the sheet corners;
 * :mod:`castor.bench.sacpaint.gateway` puts every one of those millimetre targets
-  through the robot-md-gateway, so each stroke leaves an Ed25519-signed receipt
+  through the robot-md-gateway, so each stroke leaves a signed receipt
   and a refusal is a signed promise that nothing moved;
 * :mod:`castor.bench.sacpaint.cameras` fetches the overhead picture from whatever
   is looking at the sheet — Bob's console, the carbot phone bridge, or the

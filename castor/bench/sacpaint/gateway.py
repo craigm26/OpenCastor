@@ -1,7 +1,8 @@
 """A small, loud client for the robot-md-gateway ``/v1/invoke`` endpoint.
 
 Every motion this benchmark makes goes through the gateway, so every motion
-leaves an Ed25519-signed receipt. That is the whole reason to prefer this body
+leaves a signed receipt (pqc-hybrid-v1, ML-DSA-65 and Ed25519, from a gateway
+with a hybrid attestation key; Ed25519 only from one without). That is the whole reason to prefer this body
 over a direct serial driver, and it is why this module keeps the *entire*
 response for every call rather than unwrapping it to a return value: the
 receipt is the artifact, the telemetry is a detail of it.
@@ -207,6 +208,31 @@ class InvokeResult:
         """The attestation signature over the outcome, if the gateway signed it."""
         signature = self.body.get("envelope_signature")
         return signature if isinstance(signature, Mapping) else None
+
+    def verify_receipt(
+        self,
+        *,
+        ed25519_pub: Any,
+        ml_dsa_pub: bytes | None,
+        require_pq: bool = False,
+    ) -> Any:
+        """Check this call's signed receipt (the ``outcome`` object) offline.
+
+        ``ed25519_pub`` / ``ml_dsa_pub`` are the attestation kid's keys ON
+        RECORD (the RRF stub, the registry, the pairing), never keys the
+        receipt carries. Returns a :class:`castor.crypto.hybrid.Verified`: a
+        pqc-hybrid-v1 receipt needs both halves; an Ed25519-only receipt
+        verifies as "classical signature only" unless ``ml_dsa_pub`` is given
+        (refused: no downgrade) or ``require_pq`` is set.
+        """
+        from castor.crypto.hybrid import Verified, verify_envelope_signature
+
+        outcome = self.body.get("outcome")
+        if not isinstance(outcome, Mapping):
+            return Verified(False, None, "no signed outcome in this reply (unattested)")
+        return verify_envelope_signature(
+            outcome, ed25519_pub=ed25519_pub, ml_dsa_pub=ml_dsa_pub, require_pq=require_pq
+        )
 
     def __repr__(self) -> str:
         return (

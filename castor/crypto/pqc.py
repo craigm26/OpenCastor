@@ -1,12 +1,12 @@
 """PQC robot identity — two profiles for owned vs external robots.
 
 Profile "pqc-v1" (owned/internal robots — Bob, Alex, operator-controlled):
-  - ML-DSA-65 only (NIST FIPS 204, quantum-resistant)
+  - ML-DSA-65 only (NIST FIPS 204)
   - Simpler key material; no classical component needed when operator controls both ends
 
 Profile "pqc-hybrid-v1" (external/third-party robot registrations):
   - Ed25519  (NIST SP 800-186, classical baseline)
-  - ML-DSA-65 (NIST FIPS 204, quantum-resistant primary)
+  - ML-DSA-65 (NIST FIPS 204)
   - Both algorithms sign every message; verification requires BOTH to pass
 
 Key storage layout (default):
@@ -16,9 +16,13 @@ Environment overrides:
     OPENCASTOR_ROBOT_IDENTITY_PATH   — keypair file location
     ROBOT_OWNER_MODE                 — "true" (default) → pqc-v1, "false" → pqc-hybrid-v1
 
+Signature values (pqc-hybrid-v1) use the rcan-spec combined string, see
+castor.crypto.hybrid. The key file keeps dilithium-py's expanded ML-DSA-65
+private key, so signing here still goes through dilithium-py.
+
 Dependencies:
-    cryptography>=41  (Ed25519)
-    dilithium-py>=1.0 (ML-DSA-65, FIPS 204)
+    cryptography>=50  (Ed25519; ML-DSA-65 verification)
+    dilithium-py>=1.0 (ML-DSA-65 signing with the expanded key)
 """
 
 from __future__ import annotations
@@ -159,31 +163,40 @@ def verify_robot_message_v1(ml_dsa_public: bytes, message: bytes, sig_str: str) 
 
 
 def sign_robot_message(keypair: RobotKeyPair, message: bytes) -> str:
-    """Sign *message* with both Ed25519 and ML-DSA-65.
+    """Sign *message* with both Ed25519 and ML-DSA-65 (pqc-hybrid-v1).
 
-    Returns a base64url-encoded JSON envelope:
-        {
-          "profile": "pqc-hybrid-v1",
-          "ed25519":  "<b64url sig>",
-          "ml_dsa_65": "<b64url sig>"
-        }
+    Returns the rcan-spec combined detached value, the same string
+    robot-md-gateway and every other pqc-hybrid-v1 signer here writes:
+
+        "pqc-hybrid-v1.<ed25519 sig, base64url no pad>.<ml-dsa-65 sig, base64url no pad>"
 
     Verification requires both signatures to pass.
     """
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dilithium_py.ml_dsa import ML_DSA_65
 
-    ed_priv_key = Ed25519PrivateKey.from_private_bytes(keypair.ed25519_private)
-    ed_sig = ed_priv_key.sign(message)
+    from castor.crypto.hybrid import encode_hybrid
 
+    if keypair.ed25519_private is None:
+        raise ValueError("pqc-hybrid-v1 signing needs the Ed25519 half of the keypair")
+    ed_sig = Ed25519PrivateKey.from_private_bytes(keypair.ed25519_private).sign(message)
     ml_sig = ML_DSA_65.sign(keypair.ml_dsa_private, message)
+    return encode_hybrid(ed_sig, ml_sig)
 
-    envelope = {
-        "profile": keypair.profile,
-        "ed25519": urlsafe_b64encode(ed_sig).decode(),
-        "ml_dsa_65": urlsafe_b64encode(ml_sig).decode(),
-    }
-    return urlsafe_b64encode(json.dumps(envelope, separators=(",", ":")).encode()).decode()
+
+def _legacy_envelope_halves(sig_str: str) -> tuple[bytes, bytes] | None:
+    """(ed25519, ml-dsa) from the pre-spec base64url JSON envelope
+    ``{"profile", "ed25519", "ml_dsa_65"}`` this module used to write."""
+    padded = sig_str + "=" * (-len(sig_str) % 4)
+    envelope = json.loads(urlsafe_b64decode(padded))
+    if not isinstance(envelope, dict) or envelope.get("profile") != PQC_HYBRID_V1:
+        return None
+    ed = envelope["ed25519"]
+    ml = envelope["ml_dsa_65"]
+    return (
+        urlsafe_b64decode(ed + "=" * (-len(ed) % 4)),
+        urlsafe_b64decode(ml + "=" * (-len(ml) % 4)),
+    )
 
 
 def verify_robot_message(
@@ -192,33 +205,28 @@ def verify_robot_message(
     message: bytes,
     sig_str: str,
 ) -> bool:
-    """Verify a signature envelope produced by sign_robot_message.
+    """Verify a pqc-hybrid-v1 signature: the spec's combined string, or the
+    older base64url JSON envelope this module wrote before it.
 
     Returns True only when BOTH Ed25519 AND ML-DSA-65 signatures are valid.
     Any failure (bad signature, missing field, wrong format) returns False.
+    There is no Ed25519-only path here: this identity always has both halves.
     """
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    from dilithium_py.ml_dsa import ML_DSA_65
+
+    from castor.crypto.hybrid import PQC_HYBRID_ALG, decode_hybrid, ml_dsa_verify
 
     try:
-        # Decode envelope — pad to multiple of 4 for urlsafe_b64decode
-        padded = sig_str + "=" * (-len(sig_str) % 4)
-        envelope = json.loads(urlsafe_b64decode(padded))
-
-        ed_sig = urlsafe_b64decode(envelope["ed25519"] + "=" * (-len(envelope["ed25519"]) % 4))
-        ml_sig = urlsafe_b64decode(envelope["ml_dsa_65"] + "=" * (-len(envelope["ml_dsa_65"]) % 4))
-
-        # Ed25519 verification
-        pub = Ed25519PublicKey.from_public_bytes(ed25519_pub)
-        pub.verify(ed_sig, message)
-
-        # ML-DSA-65 verification
-        if not ML_DSA_65.verify(ml_dsa_pub, message, ml_sig):
+        if sig_str.startswith(PQC_HYBRID_ALG + "."):
+            halves = decode_hybrid(sig_str)
+        else:
+            halves = _legacy_envelope_halves(sig_str)
+        if halves is None:
             return False
-
-        return True
-
+        ed_sig, ml_sig = halves
+        Ed25519PublicKey.from_public_bytes(ed25519_pub).verify(ed_sig, message)
+        return ml_dsa_verify(ml_dsa_pub, ml_sig, message)
     except InvalidSignature:
         return False
     except Exception as exc:  # noqa: BLE001

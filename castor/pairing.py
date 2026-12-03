@@ -3,9 +3,10 @@
 This bridges the robot-md-gateway (T-001 signed receipts) to the OpenCastor iOS
 app. `castor pair`:
 
-  1. Generates an Ed25519 attestation identity (the SAME throwaway approach the
-     gateway uses for its own signing key: ``Ed25519PrivateKey.generate()`` ->
-     PKCS8 PEM, ``NoEncryption``) and writes the private key to disk (0600).
+  1. Generates an attestation identity and writes the private key to disk
+     (0600): pqc-hybrid-v1 (Ed25519 + ML-DSA-65, the gateway's hybrid JSON key
+     file) when the installed gateway reads one, else the Ed25519 PKCS8 PEM it
+     always read. An existing key of either kind is reused.
   2. Wires it into the gateway's env config by setting
      ``ROBOT_MD_ATTESTATION_KEY_FILE`` and ``ROBOT_MD_ATTESTATION_KID`` — the exact
      variables ``robot_md_gateway.attestation.load_signing_identity_from_env`` reads
@@ -115,6 +116,8 @@ class AttestationIdentity:
     key_file: Path
     kid: str
     pub_file: Path
+    #: ML-DSA-65 key id when the identity is pqc-hybrid-v1, None when classical.
+    pq_kid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,21 +148,37 @@ def default_gateway_url(port: int = 8080) -> str:
     return f"http://{ip}:{port}"
 
 
+def ml_dsa_pub_file(key_file: Path) -> Path:
+    """Where the attestation key's ML-DSA-65 public key is written (base64)."""
+    return key_file.with_suffix(key_file.suffix + ".ml-dsa-65.pub")
+
+
 def generate_attestation_identity(
-    key_file: Path, *, kid: str | None = None, force: bool = False
+    key_file: Path,
+    *,
+    kid: str | None = None,
+    force: bool = False,
+    hybrid: bool | None = None,
 ) -> AttestationIdentity:
-    """Generate an Ed25519 attestation identity and persist it.
+    """Generate (or reuse) the gateway attestation identity and persist it.
 
-    Reuses the gateway's own throwaway-key recipe (PKCS8 PEM, NoEncryption) so
-    the key the gateway loads is byte-compatible with
-    ``serialization.load_pem_private_key``. Writes ``<key_file>`` (0600) and a
-    sibling ``<key_file>.pub`` (0644, SubjectPublicKeyInfo PEM) for the operator
-    / app to resolve the kid to a public key.
+    A NEW identity is pqc-hybrid-v1 (Ed25519 + ML-DSA-65, the JSON key file
+    the gateway's ``ROBOT_MD_ATTESTATION_KEY_FILE`` reads since robot-md-gateway
+    added ``robot_md_gateway.pq``) when ``hybrid`` is True, or when it is None
+    and both this runtime's ``cryptography`` and the installed gateway support
+    it. Otherwise it is the classical Ed25519 PKCS8 PEM the gateway always read.
+    An EXISTING key file of either kind is reused as it is: adding an ML-DSA-65
+    half to a live key is `castor keygen --add-pq`, a decision, never a side
+    effect of re-pairing.
 
-    kid defaults to ``gw-<sha256(raw pubkey)[:12]>`` — stable per key, unique.
+    Writes ``<key_file>`` (0600), a sibling ``<key_file>.pub`` (0644,
+    SubjectPublicKeyInfo PEM of the Ed25519 half) and, for a hybrid key,
+    ``<key_file>.ml-dsa-65.pub`` (0644, base64 raw ML-DSA-65 public key), for
+    the operator / app to resolve the kid to its public keys.
+
+    kid defaults to ``gw-<sha256(raw Ed25519 pubkey)[:12]>``: stable per key.
     """
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from castor.crypto.hybrid import hybrid_keys_supported, key_file_bytes, load_signer
 
     key_file = key_file.expanduser().resolve()
     if key_file.exists() and not force:
@@ -172,27 +191,24 @@ def generate_attestation_identity(
         # an IP address (which is how a robot on this bench lost the only copy
         # of its attestation key). An existing key is an identity to keep, and
         # re-emitting its public half is exactly what re-pairing means.
-        from cryptography.hazmat.primitives import serialization
-
-        priv = serialization.load_pem_private_key(key_file.read_bytes(), password=None)
+        signer = load_signer(key_file)
         pub_file = key_file.with_suffix(key_file.suffix + ".pub")
         if not pub_file.exists():
+            _atomic_write_bytes(pub_file, signer.public_pem(), mode=0o644)
+        if signer.hybrid and not ml_dsa_pub_file(key_file).exists():
             _atomic_write_bytes(
-                pub_file,
-                priv.public_key().public_bytes(
-                    encoding=serialization.Encoding.PEM,
-                    format=serialization.PublicFormat.SubjectPublicKeyInfo,
-                ),
+                ml_dsa_pub_file(key_file),
+                base64.b64encode(signer.ml_dsa_public).decode().encode() + b"\n",
                 mode=0o644,
             )
         if kid is None:
-            raw_pub = priv.public_key().public_bytes(
-                encoding=serialization.Encoding.Raw,
-                format=serialization.PublicFormat.Raw,
-            )
-            kid = f"gw-{hashlib.sha256(raw_pub).hexdigest()[:12]}"
-        logger.info("reusing existing attestation identity %s (kid %s)", key_file, kid)
-        return AttestationIdentity(key_file=key_file, kid=kid, pub_file=pub_file)
+            kid = f"gw-{hashlib.sha256(signer.ed25519_public).hexdigest()[:12]}"
+        logger.info(
+            "reusing existing attestation identity %s (kid %s, %s)", key_file, kid, signer.alg
+        )
+        return AttestationIdentity(
+            key_file=key_file, kid=kid, pub_file=pub_file, pq_kid=signer.pq_kid
+        )
 
     if key_file.exists():
         # FORCE ROTATES A LIVE SIGNING IDENTITY, SO KEEP THE OLD ONE.
@@ -213,29 +229,48 @@ def generate_attestation_identity(
         _atomic_write_bytes(backup, key_file.read_bytes(), mode=0o600)
         logger.warning("rotating attestation identity; previous key saved to %s", backup)
 
-    priv = Ed25519PrivateKey.generate()
-    priv_pem = priv.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
+    if hybrid is None:
+        hybrid = hybrid_keys_supported()
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from castor.crypto.hybrid import HybridSigner, MlDsaSigner
+
+    signer = HybridSigner(
+        ed25519=Ed25519PrivateKey.generate(),
+        ml_dsa=MlDsaSigner.generate() if hybrid else None,
     )
-    pub_pem = priv.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    raw_pub = priv.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
+    if signer.hybrid:
+        priv_bytes = key_file_bytes(signer)
+    else:
+        priv_bytes = signer.ed25519.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
     if kid is None:
-        kid = f"gw-{hashlib.sha256(raw_pub).hexdigest()[:12]}"
+        kid = f"gw-{hashlib.sha256(signer.ed25519_public).hexdigest()[:12]}"
 
     key_file.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_bytes(key_file, priv_pem, mode=0o600)
+    _atomic_write_bytes(key_file, priv_bytes, mode=0o600)
     pub_file = key_file.with_suffix(key_file.suffix + ".pub")
-    _atomic_write_bytes(pub_file, pub_pem, mode=0o644)
+    _atomic_write_bytes(pub_file, signer.public_pem(), mode=0o644)
+    if signer.hybrid:
+        _atomic_write_bytes(
+            ml_dsa_pub_file(key_file),
+            base64.b64encode(signer.ml_dsa_public).decode().encode() + b"\n",
+            mode=0o644,
+        )
+    else:
+        logger.warning(
+            "attestation key %s is Ed25519 only (classical signature only): this "
+            "runtime's cryptography or the installed robot-md-gateway cannot use "
+            "ML-DSA-65 keys yet",
+            key_file,
+        )
 
-    return AttestationIdentity(key_file=key_file, kid=kid, pub_file=pub_file)
+    return AttestationIdentity(key_file=key_file, kid=kid, pub_file=pub_file, pq_kid=signer.pq_kid)
 
 
 def read_bearer_from_bearers_yaml(path: Path, *, prefer_tier: str = "actuate") -> str:
@@ -580,6 +615,7 @@ def build_pair_payload(
     estop_url: str | None = None,
     attest_kid: str | None = None,
     attest_pub: str | None = None,
+    attest_pq_kid: str | None = None,
     console_url: str | None = None,
     console_token: str | None = None,
     capability_surface: dict | None = None,
@@ -591,6 +627,13 @@ def build_pair_payload(
     of its Ed25519 verify key) ride along when both are provided, so clients can
     verify this gateway's signed receipts offline. v1 parsers that predate the
     fields ignore them (unknown keys are non-breaking by contract).
+
+    attest_pq_kid rides with them when the attestation identity is
+    pqc-hybrid-v1. The ML-DSA-65 public key itself (1952 bytes) does not fit a
+    scannable QR; the pq_kid tells the client the signer HAS one, so it must
+    refuse an Ed25519-only receipt from this kid (no downgrade) and fetch the
+    ML-DSA-65 key (RRF ``/v2/keys/<kid>``, ``pq_public_key_b64``) to check both
+    halves.
 
     capability_surface — this robot's own declared capabilities (see
     ``capability_surface_from_manifest``) — rides last and is trimmed to fit
@@ -614,6 +657,8 @@ def build_pair_payload(
     if attest_kid and attest_pub:
         payload["attest_kid"] = attest_kid
         payload["attest_pub"] = attest_pub
+        if attest_pq_kid:
+            payload["attest_pq_kid"] = attest_pq_kid
     if console_url and console_token:
         # Camera feeds and model settings. Carries its OWN read-only token:
         # a feed URL ends up in image tags, screen recordings, and access logs,
@@ -681,6 +726,7 @@ def run_pair(
         console_token=console_token,
         attest_kid=identity.kid,
         attest_pub=_attest_pub_b64(identity.pub_file),
+        attest_pq_kid=identity.pq_kid,
         capability_surface=capability_surface_from_manifest(manifest_path),
         for_link=for_link,
     )

@@ -30,7 +30,6 @@ path back to this robot.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import logging
@@ -356,37 +355,33 @@ def load_attestation_kid(key_file: Path) -> str:
     env_kid = os.environ.get(ATTESTATION_KID_ENV, "").strip()
     if env_kid:
         return env_kid
-    from cryptography.hazmat.primitives import serialization
+    from castor.crypto.hybrid import load_signer
 
-    priv = serialization.load_pem_private_key(Path(key_file).read_bytes(), password=None)
-    raw = priv.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
+    raw = load_signer(key_file).ed25519_public
     return f"gw-{hashlib.sha256(raw).hexdigest()[:12]}"
 
 
 def sign_incident_report(body: dict[str, Any], key_file: Path, kid: str) -> dict[str, Any]:
-    """Attach the detached Ed25519 ``envelope_signature`` block.
+    """Attach the detached ``envelope_signature`` block.
 
     The signature covers ``canonical_json_string(body, exclude="envelope_signature")``,
     which is precisely what the receiving side recomputes before it verifies. The block
     itself is never part of its own preimage.
-    """
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    priv = serialization.load_pem_private_key(Path(key_file).read_bytes(), password=None)
-    if not isinstance(priv, Ed25519PrivateKey):
-        raise PlatAtlasIncidentError(f"{key_file}: not an Ed25519 private key")
+    The key is the gateway's attestation key. A pqc-hybrid-v1 key file (Ed25519 +
+    ML-DSA-65) writes ``{alg: "pqc-hybrid-v1", kid, sig:
+    "pqc-hybrid-v1.<ed25519>.<ml-dsa>", pq_kid}``, both halves over the same bytes; a
+    PEM key writes the classical ``{alg: "Ed25519", kid, sig}`` it always did.
+    """
+    from castor.crypto.hybrid import load_signer_bytes
+
+    try:
+        signer = load_signer_bytes(Path(key_file).read_bytes())
+    except ValueError as exc:
+        raise PlatAtlasIncidentError(f"{key_file}: not a signing key ({exc})") from None
     preimage = canonical_json_string(body, exclude="envelope_signature").encode("utf-8")
-    sig = priv.sign(preimage)
     signed = dict(body)
-    signed["envelope_signature"] = {
-        "alg": "Ed25519",
-        "kid": kid,
-        "sig": base64.b64encode(sig).decode("ascii"),
-    }
+    signed["envelope_signature"] = signer.signature_block(preimage, kid)
     return signed
 
 
