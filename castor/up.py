@@ -1530,6 +1530,7 @@ def run_up(
         attest_kid=identity.kid,
         attest_pub=base64.b64encode(_spki_der(identity.pub_file)).decode(),
         attest_pq_kid=identity.pq_kid,
+        attest_pq_sha256=identity.pq_pub_sha256,
         capability_surface=capability_surface_from_manifest(home / "ROBOT.md"),
         for_link=link,
     )

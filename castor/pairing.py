@@ -118,6 +118,10 @@ class AttestationIdentity:
     pub_file: Path
     #: ML-DSA-65 key id when the identity is pqc-hybrid-v1, None when classical.
     pq_kid: str | None = None
+    #: Full SHA-256 (64 hex) of the raw ML-DSA-65 public key, None when classical.
+    #: The pq_kid is 32 bits, few enough that whoever answers the app's key fetch
+    #: could grind ML-DSA-65 keypairs until one matches; this pins the exact key.
+    pq_pub_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,6 +150,13 @@ def default_gateway_url(port: int = 8080) -> str:
     except OSError:
         pass
     return f"http://{ip}:{port}"
+
+
+def _pq_pub_sha256(signer) -> str | None:
+    """Lowercase hex SHA-256 of the raw ML-DSA-65 public key (robot-md-gateway's
+    ``pq_pub_sha256`` spelling), or None for a classical key."""
+    pub = signer.ml_dsa_public
+    return hashlib.sha256(pub).hexdigest() if pub is not None else None
 
 
 def ml_dsa_pub_file(key_file: Path) -> Path:
@@ -207,7 +218,11 @@ def generate_attestation_identity(
             "reusing existing attestation identity %s (kid %s, %s)", key_file, kid, signer.alg
         )
         return AttestationIdentity(
-            key_file=key_file, kid=kid, pub_file=pub_file, pq_kid=signer.pq_kid
+            key_file=key_file,
+            kid=kid,
+            pub_file=pub_file,
+            pq_kid=signer.pq_kid,
+            pq_pub_sha256=_pq_pub_sha256(signer),
         )
 
     if key_file.exists():
@@ -270,7 +285,13 @@ def generate_attestation_identity(
             key_file,
         )
 
-    return AttestationIdentity(key_file=key_file, kid=kid, pub_file=pub_file, pq_kid=signer.pq_kid)
+    return AttestationIdentity(
+        key_file=key_file,
+        kid=kid,
+        pub_file=pub_file,
+        pq_kid=signer.pq_kid,
+        pq_pub_sha256=_pq_pub_sha256(signer),
+    )
 
 
 def read_bearer_from_bearers_yaml(path: Path, *, prefer_tier: str = "actuate") -> str:
@@ -616,6 +637,7 @@ def build_pair_payload(
     attest_kid: str | None = None,
     attest_pub: str | None = None,
     attest_pq_kid: str | None = None,
+    attest_pq_sha256: str | None = None,
     console_url: str | None = None,
     console_token: str | None = None,
     capability_surface: dict | None = None,
@@ -634,6 +656,13 @@ def build_pair_payload(
     refuse an Ed25519-only receipt from this kid (no downgrade) and fetch the
     ML-DSA-65 key (RRF ``/v2/keys/<kid>``, ``pq_public_key_b64``) to check both
     halves.
+
+    attest_pq_sha256 rides with it: the full SHA-256 (64 lowercase hex) of that
+    raw ML-DSA-65 public key, robot-md-gateway's ``pq_pub_sha256``. The pq_kid is
+    only 32 bits, so a source answering the key fetch could grind about 2^32
+    ML-DSA-65 keypairs until one matches it; the client must accept a fetched key
+    only when its SHA-256 equals this value. The QR stays the trust root for
+    both halves.
 
     capability_surface — this robot's own declared capabilities (see
     ``capability_surface_from_manifest``) — rides last and is trimmed to fit
@@ -659,6 +688,8 @@ def build_pair_payload(
         payload["attest_pub"] = attest_pub
         if attest_pq_kid:
             payload["attest_pq_kid"] = attest_pq_kid
+        if attest_pq_sha256:
+            payload["attest_pq_sha256"] = attest_pq_sha256
     if console_url and console_token:
         # Camera feeds and model settings. Carries its OWN read-only token:
         # a feed URL ends up in image tags, screen recordings, and access logs,
@@ -727,6 +758,7 @@ def run_pair(
         attest_kid=identity.kid,
         attest_pub=_attest_pub_b64(identity.pub_file),
         attest_pq_kid=identity.pq_kid,
+        attest_pq_sha256=identity.pq_pub_sha256,
         capability_surface=capability_surface_from_manifest(manifest_path),
         for_link=for_link,
     )
