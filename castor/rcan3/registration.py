@@ -1,4 +1,4 @@
-"""castor.rcan3.registration — mint an RRN at robotregistryfoundation.org.
+"""castor.rcan3.registration: mint an RRN at robotregistryfoundation.org.
 
 rcan 3.8 changed ``rcan.registry.RegistryClient.register()``: rcan.dev stopped
 issuing RRNs on 2026-11-28 (rcan-spec #252), so registration now goes to RRF as
