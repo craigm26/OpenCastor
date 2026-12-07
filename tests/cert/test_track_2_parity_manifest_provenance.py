@@ -14,14 +14,15 @@ gateway checkout.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from robot_md_gateway.manifest_provenance import (
     ManifestProvenanceResult,
     verify_manifest,
 )
 
-FIXTURES = Path(__file__).parent.parent / "fixtures" / "manifests"
+from ._signed_manifests import signed_manifest_dir
+
+# Signed at test time with a fresh key: footer v2 (see _signed_manifests).
+FIXTURES = signed_manifest_dir()
 
 
 class _Resolver:

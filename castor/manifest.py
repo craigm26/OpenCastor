@@ -53,6 +53,7 @@ def signed_text(body: str, priv, kid: str) -> str:
     sig = base64.b64encode(priv.sign(MANIFEST_SIG_CONTEXT + canonical.encode("utf-8"))).decode()
     return f"{canonical}\n<!-- ROBOT-MD-SIG v=2 kid={kid} sig={sig} -->\n"
 
+
 _CAP_LINE = re.compile(r"^(?P<indent>\s*)-\s*(?P<name>[A-Za-z0-9._-]+)\s*$")
 
 
