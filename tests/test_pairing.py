@@ -132,15 +132,22 @@ def test_estop_url_included_only_when_provided(tmp_path, manifest):
 
 
 def test_attestation_keypair_written_and_loadable(tmp_path, manifest):
+    from castor.crypto.hybrid import load_signer
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
     result = _run(tmp_path, manifest)
     key_file = result.identity.key_file
     assert key_file.exists()
-    # The gateway loads this via load_pem_private_key — must be an Ed25519 PKCS8 PEM.
-    priv = load_pem_private_key(key_file.read_bytes(), password=None)
-    assert isinstance(priv, Ed25519PrivateKey)
+    # The gateway loads this via load_signer / load_signing_identity_from_env:
+    # pqc-hybrid-v1 JSON when robot-md-gateway supports PQ, or Ed25519 PKCS8 PEM otherwise.
+    signer = load_signer(key_file)
+    if signer.hybrid:
+        assert result.identity.pq_kid is not None
+        assert pairing.ml_dsa_pub_file(key_file).exists()
+    else:
+        priv = load_pem_private_key(key_file.read_bytes(), password=None)
+        assert isinstance(priv, Ed25519PrivateKey)
     # A sibling public key PEM is written for kid resolution.
     assert result.identity.pub_file.exists()
     assert result.identity.kid.startswith("gw-")
