@@ -19,20 +19,21 @@ Fixture pattern mirrors gateway's
 from __future__ import annotations
 
 import time
-from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
-
 from robot_md_gateway.cert import report as cert_report
 from robot_md_gateway.cert.audit import AuditChain, verify_audit_bundle
 from robot_md_gateway.cert.policy import ToolAllowlist
 from robot_md_gateway.cert.safety import GatewayState, SafetyMonitor
 from robot_md_gateway.receiver import make_app
 
-FIXTURES = Path(__file__).parent.parent / "fixtures" / "manifests"
+from ._signed_manifests import signed_manifest_dir
+
+# Signed at test time with a fresh key: footer v2 (see _signed_manifests).
+FIXTURES = signed_manifest_dir()
 
 
 class _FakeResolver:
@@ -176,11 +177,16 @@ def test_ac_001_allow_records_audit_entry():
         json=_envelope(msg_id="msg-ac-001-allow"),
     )
     assert response.status_code == 200
-    assert len(chain.entries) == 1
-    entry = chain.entries[0]
+    # robot-md-gateway 0.5.0a8 (OC-M-04) records an "intent" entry once every gate
+    # has passed and before the actuator is called, then the "outcome" entry, so an
+    # allow is a linked pair.
+    assert [e.entry_kind for e in chain.entries] == ["intent", "outcome"]
+    intent, entry = chain.entries
     assert entry.decision == "allow"
     assert entry.msg_id == "msg-ac-001-allow"
     assert entry.envelope_kid is not None
+    assert intent.msg_id == entry.msg_id
+    assert entry.intent_chain_hash == intent.chain_hash
 
 
 def test_ac_001_deny_records_audit_entry():
@@ -228,7 +234,8 @@ def test_ac_001_signed_bundle_verifies_offline():
         headers={"Authorization": "Bearer actuate-token"},
         json=_envelope(msg_id="msg-ac-001-bundle-2", tool_name="mcp__robot__not_allowed"),
     )
-    assert len(chain.entries) == 2
+    # The allow is an intent and an outcome entry; the deny is one entry.
+    assert [e.decision for e in chain.entries] == ["allow", "allow", "deny"]
 
     priv_pem, pub_pem = _ed25519_pair()
     bundle = chain.export_signed(

@@ -31,11 +31,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 #: The gateway's footer shape, verbatim (robot-md-gateway manifest_provenance).
-#: The signature covers text[:match.start()] — the body WITHOUT the newline
-#: that precedes the comment. One byte of framing; see castor.up's bench note.
+#: Footer v2 (robot-md-gateway 0.5.0a13+): `<!-- ROBOT-MD-SIG v=2 kid=.. sig=.. -->`.
+#: The signature covers MANIFEST_SIG_CONTEXT + text[:match.start()] — the body
+#: WITHOUT the newline that precedes the comment (one byte of framing; see
+#: castor.up's bench note). The context prefix keeps an INVOKE envelope
+#: signature (canonical JSON) from the same key from passing as a manifest
+#: signature. The unversioned footer is still matched, so re-signing replaces
+#: it, but the gateway refuses it.
+MANIFEST_SIG_CONTEXT = b"robot-md/manifest-signature/v2\n"
 SIG_RE = re.compile(
-    r"\n<!--\s*ROBOT-MD-SIG\s+kid=(?P<kid>\S+)\s+sig=(?P<sig>[A-Za-z0-9+/=]+)\s*-->\s*\Z"
+    r"\n<!--\s*ROBOT-MD-SIG\s+(?:v=(?P<v>\d+)\s+)?kid=(?P<kid>\S+)"
+    r"\s+sig=(?P<sig>[A-Za-z0-9+/=]+)\s*-->\s*\Z"
 )
+
+
+def signed_text(body: str, priv, kid: str) -> str:
+    """``body`` with a v2 footer: what every signer here writes. ``priv`` is an
+    Ed25519 private key. The trailing newlines are dropped first, because the
+    gateway verifies the body without the newline before the footer."""
+    canonical = body.rstrip("\n")
+    sig = base64.b64encode(priv.sign(MANIFEST_SIG_CONTEXT + canonical.encode("utf-8"))).decode()
+    return f"{canonical}\n<!-- ROBOT-MD-SIG v=2 kid={kid} sig={sig} -->\n"
+
 
 _CAP_LINE = re.compile(r"^(?P<indent>\s*)-\s*(?P<name>[A-Za-z0-9._-]+)\s*$")
 
@@ -148,9 +165,14 @@ def verify(path: Path, *, pub_pem: bytes) -> tuple[bool, str]:
     m = SIG_RE.search(text)
     if m is None:
         return False, "no ROBOT-MD-SIG footer"
+    if m.group("v") != "2":
+        return False, "legacy ROBOT-MD-SIG footer (no v=2); re-sign with `castor manifest sign`"
     try:
         pub = serialization.load_pem_public_key(pub_pem)
-        pub.verify(base64.b64decode(m.group("sig")), text[: m.start()].encode("utf-8"))
+        pub.verify(
+            base64.b64decode(m.group("sig")),
+            MANIFEST_SIG_CONTEXT + text[: m.start()].encode("utf-8"),
+        )
     except InvalidSignature:
         return False, "signature did not verify against the body"
     except Exception as exc:  # noqa: BLE001
@@ -164,10 +186,8 @@ def _write_signed(path: Path, body: str, *, key_file: Path, kid: str | None) -> 
     if kid is None:
         raise ValueError("no kid: the manifest was never signed and none was given")
     priv = serialization.load_pem_private_key(key_file.read_bytes(), password=None)
-    canonical = body.rstrip("\n")
-    sig = base64.b64encode(priv.sign(canonical.encode("utf-8"))).decode()
     # Atomic-ish: a crash mid-write must not leave a half manifest where a
     # gateway restart would read it.
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(f"{canonical}\n<!-- ROBOT-MD-SIG kid={kid} sig={sig} -->\n")
+    tmp.write_text(signed_text(body, priv, kid))
     tmp.replace(path)

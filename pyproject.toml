@@ -7,7 +7,7 @@ name = "opencastor"
 # Epoch 1: ninety-seven CalVer releases (2026.x) sit above any 3.x under PEP 440,
 # so a bare `pip install opencastor` picked an April wheel with no `castor up`.
 # The epoch makes every 1!3.x release sort above them. Keep it.
-version = "1!3.5.0"
+version = "1!3.7.0"
 description = "The Universal Runtime for Embodied AI"
 readme = "README.md"
 license = "Apache-2.0"
@@ -74,12 +74,16 @@ dependencies = [
     # CLI & Demo
     "rich>=13.0.0",
     "argcomplete>=3.0.0",
-    # RCAN Python SDK — official protocol implementation
-    "rcan>=3.3,<4",
+    # RCAN Python SDK — official protocol implementation. 3.5 is the first release
+    # that refuses a cross-registry command with no consent record (3.3 and 3.4 allow it);
+    # 3.6 is the first with AUTHORIZE = 45, which castor.rcan.MessageType mirrors.
+    # 3.8 is the first whose RegistryClient.register() signs and registers at RRF
+    # (castor.rcan3.registration calls that form; the old one raises TypeError).
+    "rcan>=3.8,<4",
     # Gateway Authority enforcement (Plan 6 Track 2 / Plan 7 open-core)
     # 0.5.0a8: the shipper that stops (exit 3) on a cut export, which the
     # RestartPreventExitStatus=3 in castor up's shipper unit is written for.
-    "robot-md-gateway>=0.5.0a8",
+    "robot-md-gateway>=0.5.0a13",
     # The robot saying where it is. HARD dep, not an extra, for the same reason
     # fastapi is one: `castor up` ALWAYS writes <name>-discovery.service, and a
     # host that arrives without zeroconf arrives with a unit that restart-loops
@@ -121,7 +125,7 @@ channels = [
 ]
 rcan = [
     "zeroconf>=0.131.0",
-    "rcan>=3.3,<4",
+    "rcan>=3.8,<4",
 ]
 dynamixel = ["dynamixel-sdk>=3.7.31"]
 hlabs = ["python-can>=4.0"]  # HLaboratories ACB v2.0 CAN Bus support (pyserial is a core dep)
@@ -163,7 +167,10 @@ simulation = []  # Gazebo uses ROS2/rclpy; Webots via REST — no extra pip deps
 # Sacramento PaintBench (castor bench sacpaint): the Inspect Robots eval stack. Kept out of core so
 # `pip install opencastor` and the ten-minute path never pull an eval framework.
 paintbench = ["inspect-robots>=0.58.0"]
-paintbench-agent = ["inspect-robots>=0.58.0", "inspect-robots-agent>=0.26.0"]
+# Below 0.30: agent_strokes wraps the plugin's toolset, and 0.30 replaced it with
+# inspect-robots' ToolAdapter, whose setpoint tracking a stroke's planned targets
+# would have to go through. Port that before lifting this pin.
+paintbench-agent = ["inspect-robots>=0.58.0", "inspect-robots-agent>=0.26.0,<0.30"]
 all = [
     # Keep this installable across supported Python versions.
     # Neonize-based extras (rpi/whatsapp/channels) are intentionally excluded because

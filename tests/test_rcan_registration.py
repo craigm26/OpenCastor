@@ -5,8 +5,6 @@ from __future__ import annotations
 import pathlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
-
 # ---------------------------------------------------------------------------
 # _print_manual_registration_url
 # ---------------------------------------------------------------------------
@@ -65,17 +63,10 @@ def test_programmatic_register_success(capsys):
 
     mock_result = {"rrn": "RRN-000000000042", "uri": "rcan://registry.rcan.dev/acme/arm/v1/x"}
 
-    async def _fake_register(*a, **kw):
-        return mock_result
-
-    mock_client = AsyncMock()
-    mock_client.register = _fake_register
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-
-    with patch("rcan.registry.RegistryClient", return_value=mock_client):
+    with patch(
+        "castor.rcan3.registration.register_with_rrf", return_value=mock_result
+    ) as fake_register:
         rrn = _programmatic_register(
-            api_key="rcan_test",
             manufacturer="acme",
             model="arm",
             version="v1",
@@ -85,6 +76,9 @@ def test_programmatic_register_success(capsys):
         )
 
     assert rrn == "RRN-000000000042"
+    fake_register.assert_called_once_with(
+        name="TestBot", manufacturer="acme", model="arm", firmware_version="v1"
+    )
     out = capsys.readouterr().out
     assert "RRN-000000000042" in out
 
@@ -92,17 +86,11 @@ def test_programmatic_register_success(capsys):
 def test_programmatic_register_network_error(capsys):
     from castor.wizard import _programmatic_register
 
-    async def _fail(*a, **kw):
-        raise Exception("Connection refused")
-
-    mock_client = AsyncMock()
-    mock_client.register = _fail
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-
-    with patch("rcan.registry.RegistryClient", return_value=mock_client):
+    with patch(
+        "castor.rcan3.registration.register_with_rrf",
+        side_effect=Exception("Connection refused"),
+    ):
         rrn = _programmatic_register(
-            api_key="rcan_test",
             manufacturer="acme",
             model="arm",
             version="v1",
@@ -121,39 +109,48 @@ def test_programmatic_register_network_error(capsys):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_registry_client_register_returns_rrn():
-    from rcan.registry import RegistryClient
+def test_register_with_rrf_signs_with_the_robot_identity(tmp_path):
+    """castor's caller matches the released rcan RegistryClient.register().
 
-    result_data = {
-        "rrn": "RRN-000000000099",
-        "uri": "rcan://registry.rcan.dev/myco/mybot/v2/unit-001",
-        "registered_at": "2026-03-05T00:00:00Z",
-        "verification_tier": "community",
-    }
+    rcan 3.8 replaced the rcan.dev API-key form (version=, device_id=,
+    metadata=) with a body signed by the robot's own keys and posted to RRF.
+    This drives the real client with only the HTTP layer faked, so a drift in
+    either signature fails here instead of in a user's wizard.
+    """
+    from rcan import verify_body
 
+    from castor.rcan3.identity import load_or_generate_identity
+    from castor.rcan3.registration import register_with_rrf
+
+    result_data = {"rrn": "RRN-000000000099", "registered_at": "2026-12-03T00:00:00Z"}
     mock_resp = MagicMock()
     mock_resp.status_code = 201
     mock_resp.json.return_value = result_data
     mock_resp.raise_for_status = MagicMock()
 
     mock_http = AsyncMock()
-    mock_http.post = AsyncMock(return_value=mock_resp)
+    mock_http.request = AsyncMock(return_value=mock_resp)
     mock_http.is_closed = False
 
-    client = RegistryClient(api_key="rcan_testkey")
-    client._client = mock_http
-
-    result = await client.register(
-        manufacturer="myco",
-        model="mybot",
-        version="v2",
-        device_id="unit-001",
-        metadata={"opencastor": True},
-    )
+    with patch("httpx.AsyncClient", return_value=mock_http):
+        result = register_with_rrf(
+            name="unit-001",
+            manufacturer="myco",
+            model="mybot",
+            firmware_version="v2",
+            keydir=tmp_path / "keys",  # never the robot's real ~/.castor/keys
+        )
 
     assert result["rrn"] == "RRN-000000000099"
-    assert result["verification_tier"] == "community"
+    method, path = mock_http.request.call_args.args
+    body = mock_http.request.call_args.kwargs["json"]
+    assert (method, path) == ("POST", "/v2/robots/register")
+    assert body["name"] == "unit-001"
+    assert body["manufacturer"] == "myco"
+    assert body["firmware_version"] == "v2"
+    # Signed by the identity created in the test keydir, not the default one.
+    ident = load_or_generate_identity(keydir=tmp_path / "keys")
+    assert verify_body(body, ident.keypair.public_key_bytes)
 
 
 # ---------------------------------------------------------------------------

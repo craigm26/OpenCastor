@@ -119,3 +119,48 @@ def test_the_footer_matches_the_gateways_own_regex(signed):
     path, key, _ = signed
     manifest.add_capability(path, "sensor.battery", key_file=key)
     assert manifest.SIG_RE.search(path.read_text())
+
+
+def _legacy_footer(path, key):
+    """Rewrite ``path`` with the pre-v2 footer (signature over the bare body)."""
+    import base64 as _b64
+
+    from cryptography.hazmat.primitives import serialization as _ser
+
+    body = manifest.Manifest.load(path).body.rstrip("\n")
+    priv = _ser.load_pem_private_key(key.read_bytes(), password=None)
+    sig = _b64.b64encode(priv.sign(body.encode())).decode()
+    path.write_text(f"{body}\n<!-- ROBOT-MD-SIG kid=test-manifest sig={sig} -->\n")
+
+
+def test_footer_is_v2(signed):
+    path, _, _ = signed
+    m = manifest.SIG_RE.search(path.read_text())
+    assert m and m.group("v") == "2"
+
+
+def test_legacy_footer_is_refused_and_resigning_fixes_it(signed):
+    path, key, pub = signed
+    _legacy_footer(path, key)
+    ok, why = manifest.verify(path, pub_pem=pub.read_bytes())
+    assert not ok and "legacy" in why
+    manifest.sign(path, key_file=key, kid="test-manifest")
+    text = path.read_text()
+    assert text.count("ROBOT-MD-SIG") == 1, "re-signing replaces the old footer"
+    ok, why = manifest.verify(path, pub_pem=pub.read_bytes())
+    assert ok, why
+
+
+def test_the_gateway_itself_accepts_the_footer(signed):
+    """Verify with robot-md-gateway's own code when the installed one has v2."""
+    mp = pytest.importorskip("robot_md_gateway.manifest_provenance")
+    if not hasattr(mp, "MANIFEST_SIG_CONTEXT"):
+        pytest.skip("installed robot-md-gateway predates footer v2")
+    path, _, pub = signed
+
+    class _Resolver:
+        def resolve_public_key_pem(self, kid):
+            return pub.read_bytes() if kid == "test-manifest" else None
+
+    result = mp.verify_manifest(path, resolver=_Resolver())
+    assert result.accepted, result.reason

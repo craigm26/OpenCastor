@@ -9,6 +9,156 @@ Versions switched from date-based (`YYYY.MM.DD.patch`) to SemVer at
 
 ## [Unreleased]
 
+### Changed: ROBOT.md signatures use footer v2
+
+`castor up`, `castor manifest sign` and the capability edits now write
+`<!-- ROBOT-MD-SIG v=2 kid=.. sig=.. -->`, signed over
+`robot-md/manifest-signature/v2\n` plus the body, which is what
+robot-md-gateway 0.5.0a13+ verifies (it refuses the old unversioned footer).
+`castor manifest verify` refuses the old footer too; `castor manifest sign`
+replaces it. Existing robots: run `castor manifest sign` once, then upgrade
+the gateway.
+Requires `robot-md-gateway>=0.5.0a13`.
+
+### Changed (docs): how the README describes OpenCastor
+
+- The README and `docs/rcan-integration.md` describe OpenCastor as an open-source robot runtime and
+  product that is one client of robot-md-gateway, separate from the vendor-neutral RCAN spec and the
+  Bounded Embodiment test method and kit. They no longer call the gateway OpenCastor's kernel:
+  OpenCastor does not embed the gateway yet, as the README's safety notice already said.
+
+## [3.7.0] - 2026-10-19
+
+Published on PyPI as `1!3.7.0` (the epoch is required; see `docs/pypi-versioning.md`). The
+message-type change below is a wire break.
+
+### Added: Dream Labs' Dream-1 with your own key (`castor dream`, bridge `dream.*`)
+
+Dream-1 (https://dreamlabs.ai) is a vision-language-action model: camera frames, the robot's
+state and a task in words go out, a chunk of 48 actions comes back. You bring your own key.
+
+- `castor dream key` checks the key with Dream Labs, then saves it to `~/.dreamlabs/credentials`
+  (0600), the file Dream Labs' own tools read. `castor dream check [--duck]` lists the models
+  the key may run, and `castor dream clear` removes it. `DREAM_API_KEY` in the environment wins.
+- The Microduck bridge answers a second verb family itself, `dream.*`: `dream.key.set`,
+  `dream.key.check`, `dream.key.clear`, `dream.status`, `dream.act` and `dream.end`. A phone hands
+  the key over once and never holds it again. `dream.act` returns the action chunk and moves
+  nothing: the client plays the rows through the `robot.move` it already sends, past the same
+  deadman. The greeting now says `"dream": true`.
+- The bridge now forwards robotd's bytes a whole line at a time, so an answer written from
+  another thread can never land inside a robotd line.
+- `castor/dream.py` speaks the wire itself with the standard library (`/v1/get_action`,
+  `/v1/end_session`, `/v1/models`) rather than depending on `dreamlabs-client`. That package
+  needs numpy and Python 3.11, which the bridge must not. Its `DreamClient` also streams every
+  camera tick to Dream Labs' live service by default. Here, pictures leave only inside the
+  request that asks for an action.
+- Fixed: the bridge now also answers `studio.installPolicy`, the name Microduck Studio has sent
+  since 2026-10-02. Before this, that line was forwarded to robotd, which has no such method, so
+  installing a policy from the app through a castor bridge waited forever.
+- `MICRODUCK_EMBODIMENT` is castor's convention for a duck: state and action are the walk
+  command `[vx, vy, vyaw]`, and the camera is `head`. Dream-1's public model drives two-arm YAM
+  robots, so a duck runs a model fine-tuned on duck recordings. `dream.key.check` marks which
+  models fit.
+
+### Changed (wire): RCAN MessageType numbers now follow the spec
+
+`castor.rcan.MessageType` used a pre-v2.1 numbering for 1-19 (DISCOVER=1, COMMAND=3,
+AUTHORIZE=9, TRANSPARENCY=18, ...) that disagreed with RCAN spec §3.2, rcan-py and rcan-ts.
+It now uses the spec table (1-45), and a test fails if it ever drifts from `rcan.MessageType`.
+Names are unchanged, so code that uses `MessageType.X` needs no edits; code or fixtures that
+use bare numbers do.
+
+| Name | Before | Now |
+|------|-------:|----:|
+| COMMAND | 3 | 1 |
+| STATUS | 2 | 3 |
+| DISCOVER | 1 | 9 |
+| ACK | 7 | 17 (alias of COMMAND_ACK) |
+| REGISTRY_REGISTER | 13 | 14 |
+| REGISTRY_RESOLVE | 14 | 15 |
+| INVOKE_CANCEL | 15 | 13 |
+| TRANSPARENCY | 18 | 16 |
+| AUTHORIZE | 9 | 45 |
+| STREAM / EVENT / HANDOFF | 4 / 5 / 19 | 100 / 101 / 102 |
+| REGISTRY_REGISTER_RESULT / REGISTRY_RESOLVE_RESULT | 16 / 17 | 103 / 104 |
+
+The last five have no spec equivalent and moved to the vendor range (100+). New types from
+the spec are now available by name: RESPONSE, HEARTBEAT, CONFIG, AUTH, COMMAND_ACK,
+COMMAND_NACK, ROBOT_REVOCATION. `rcan>=3.6` is now required.
+
+**Interoperability.** A robot on this release decodes messages from OpenCastor 3.6 and
+earlier: those always carry `type_name`, and when the name disagrees with the number the
+name wins (with a deprecation warning). A bare number is always read with the spec table.
+OpenCastor 3.6 and earlier cannot decode messages from this release, so upgrade every robot
+that federates with others. The unauthenticated DISCOVER exemption on
+`POST /api/rcan/message` now applies to 9, not 1 (1 is COMMAND and needs auth). The JS SDK
+in `sdk/js` sends 13/14/15 for INVOKE_CANCEL/REGISTRY_REGISTER/REGISTRY_RESOLVE.
+robot-md-gateway, its actuators, the iOS app and the Flutter client use type names, not
+numbers, and are unaffected.
+
+## [3.6.1] - 2026-10-09
+
+Published on PyPI as `1!3.6.1`. The same code as 3.6.0, which was tagged but never reached PyPI.
+
+### Fixed
+
+- **The release workflow could not read the version.** Its release job ran on Python 3.10,
+  which has no `tomllib`, so the step that reads the version from `pyproject.toml` failed and
+  the v3.6.0 run stopped before publishing. The job now runs on Python 3.11.
+
+## [3.6.0] - 2026-10-09
+
+Tagged, but not published to PyPI: the release workflow failed (see 3.6.1). Install `1!3.6.1`,
+which has the same code.
+
+### Safety: the base workspace, re-checked every control cycle (EV-03)
+
+The EV-03 hostile-model test (simulated rover, random and malformed commands where the model's
+would go) found that the safety layer held speed but not position. See
+[docs/safety/workspace.md](docs/safety/workspace.md).
+
+- **A motor value that is not a finite number is refused and stops the motors.** Clamping used
+  `min()`/`max()`, and `min(hi, nan)` is `hi`: a NaN velocity from a model reached `/dev/motor` as
+  full speed, `True` as 1.0 and a string as whatever it parsed to.
+- **Optional base workspace, `safety.workspace`** (`castor/safety/workspace.py`): keep-in polygon,
+  keep-outs, top speed, worst-case deceleration, reaction time, margin. A move whose stopping path
+  leaves the workspace, or comes within the margin of any edge, is refused and `/dev/motor` gets a
+  zero-translation command, instead of the previous command running on. The path is checked in
+  both directions during a reversal (the base brakes the way it was going) and exactly against each
+  edge, so a narrow keep-out cannot fall between sample points. The pose comes from a pose source a localizer registers
+  (`register_pose_source()`). OpenCastor ships no localizer: with no pose, every translating move
+  is refused; stops and turning in place still work. Absent block, no change. An invalid block
+  stops `castor run` at boot and names every problem.
+- **The standing command is re-checked every control cycle**
+  (`castor/safety/workspace_enforcer.py`). `castor run` writes `/dev/motor` once per brain step, so
+  with a slow brain an accepted full-speed command ran on after its stopping path had left the
+  workspace. A thread re-checks it at `enforce_hz` (default 50 Hz) and stops the motors when it
+  has to be replaced. It never starts them.
+- **A refused motor command stops the motors, on every path.** Drivers register their `stop()`
+  with the safety layer (`SafetyLayer.add_motor_halt()`), which calls it whenever it refuses a
+  motor command or replaces the standing one. `POST /api/action` used to answer 422 to a NaN
+  velocity while the last accepted move kept running.
+- **`castor run` hands the motors what the safety layer left standing, or stops them.** When the
+  paced read-back of `/dev/motor` was refused, the brain's raw, unchecked action went to the
+  driver; now the motors stop. With a workspace configured, an action the wheels do not take
+  (`wait`, `grip`, no `type`) stops them too, so the per-cycle re-check sees what they run.
+
+In simulation (seeds 7, 11 and 23, 10 minutes each, a 2 Hz brain on a 50 Hz control loop, pose
+from the simulator's ground truth), the workspace policy without the per-cycle re-check let the
+rover out of its bay on every seed, 0.03 to 0.18 m; with it, the rover stayed inside on every
+seed. Simulation results, not hardware.
+
+Wired into `castor run` only. The `castor up` runtime (`castor.api`) does not read
+`safety.workspace` yet.
+
+### Also in this release
+
+- **Requires rcan 3.5 or later.** rcan 3.3 and 3.4 let a cross-registry command through with no
+  consent record; 3.5 is the first release that refuses it (#973).
+- **Release tags carry no epoch.** `v3.6.0` publishes `1!3.6.0`; the release check now requires
+  the epoch in `pyproject.toml` for every 3.x tag (#974).
+- CI's lint step passes again, so the test suite runs on every PR (#973).
+
 ## [3.5.0] - 2026-09-27
 
 Published on PyPI as `1!3.5.0` (the epoch is required; see `docs/pypi-versioning.md`).

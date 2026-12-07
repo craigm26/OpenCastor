@@ -121,9 +121,11 @@ def _load_benchmark_record(record_path: "str | None") -> dict:
     for key in ("reference_sha256", "ink_sha256"):
         val = rec.get(key)
         if val is None:
-            val = (rec.get("evidence") or {}).get(key) if isinstance(
-                rec.get("evidence"), dict
-            ) else None
+            val = (
+                (rec.get("evidence") or {}).get(key)
+                if isinstance(rec.get("evidence"), dict)
+                else None
+            )
         if val:
             details[key] = val
 
@@ -229,9 +231,7 @@ def _cmd_compliance_submit(args) -> int:
                     f"{md.get('manufacturer', '')}/{md.get('model', '')}/{md.get('version', '')}"
                 )
                 _basis = getattr(args, "annex_iii_basis", None) or extra.get("annex_iii_basis")
-                _status = getattr(args, "conformity_status", None) or extra.get(
-                    "conformity_status"
-                )
+                _status = getattr(args, "conformity_status", None) or extra.get("conformity_status")
                 if _basis:
                     extra["annex_iii_basis"] = _basis
                 if _status:
@@ -1526,8 +1526,7 @@ def cmd_node(args) -> None:
 
 
 def cmd_register(args) -> None:
-    """Register this robot with rcan.dev and get a globally unique RRN."""
-    import os
+    """Register this robot with RRF and get a globally unique RRN."""
     import sys
 
     # Load config
@@ -1569,12 +1568,6 @@ def cmd_register(args) -> None:
     model = args.model or meta.get("model") or ""
     version = args.version or meta.get("version") or meta.get("firmware_version") or "v1"
     device_id = args.device_id or meta.get("robot_uuid", "")[:8] or "unit-001"
-    api_key = (
-        args.api_key
-        or os.environ.get("RCAN_API_KEY")
-        or os.environ.get("OPENCASTOR_RCAN_KEY")
-        or ""
-    )
 
     if not manufacturer:
         manufacturer = input("Manufacturer / org name [opencastor]: ").strip() or "opencastor"
@@ -1591,32 +1584,6 @@ def cmd_register(args) -> None:
         if ans not in ("y", "yes"):
             sys.exit(0)
 
-    if not api_key:
-        print("\n🔑 No RCAN API key found.")
-        print("   Get a free key at: https://rcan.dev/register")
-        print("   Or set: export RCAN_API_KEY=<your-key>\n")
-        api_key = input("Paste API key (Enter to open browser instead): ").strip()
-        if not api_key:
-            try:
-                import urllib.parse
-
-                params = urllib.parse.urlencode(
-                    {
-                        "manufacturer": manufacturer,
-                        "model": model,
-                        "version": version,
-                        "source": "castor-cli",
-                    }
-                )
-                url = f"https://robotregistryfoundation.org/registry/register?{params}"
-                import webbrowser
-
-                webbrowser.open(url)
-                print(f"\n   Opened: {url}")
-            except Exception:
-                print("\n   Register at: https://robotregistryfoundation.org/registry")
-            sys.exit(0)
-
     # SDK compat pre-registration check
     from castor.rcan.sdk_compat import validate_before_register
 
@@ -1631,30 +1598,17 @@ def cmd_register(args) -> None:
         )
         sys.exit(1)
 
-    # Register
-    print(
-        f"\n📡 Registering {manufacturer}/{model} {version} with rcan.dev...", end=" ", flush=True
-    )
+    # Register at RRF, signed with this robot's identity (rcan>=3.8; no API key)
+    print(f"\n📡 Registering {manufacturer}/{model} {version} with RRF...", end=" ", flush=True)
     try:
-        import asyncio
+        from castor.rcan3.registration import register_with_rrf
 
-        from rcan.registry import RegistryClient
-
-        async def _register():
-            async with RegistryClient(api_key=api_key) as client:
-                return await client.register(
-                    manufacturer=manufacturer,
-                    model=model,
-                    version=version,
-                    device_id=device_id,
-                    metadata={
-                        "robot_name": meta.get("robot_name", model),
-                        "rcan_version": "3.0",
-                        "opencastor": True,
-                    },
-                )
-
-        result = asyncio.run(_register())
+        result = register_with_rrf(
+            name=meta.get("robot_name") or device_id,
+            manufacturer=manufacturer,
+            model=model,
+            firmware_version=version,
+        )
         rrn = result.get("rrn", "")
 
         if rrn:
@@ -1671,15 +1625,6 @@ def cmd_register(args) -> None:
             with open(args.config, "w") as f:
                 yaml.dump(config, f, sort_keys=False, default_flow_style=False)
             print(f"   ✓ RRN written to {args.config}")
-
-            # Save API key for future use
-            try:
-                from castor.wizard import _write_env_var
-
-                _write_env_var("RCAN_API_KEY", api_key)
-                print("   ✓ API key saved to ~/.opencastor/env")
-            except Exception:
-                pass
         else:
             print("⚠️  Unexpected response — no RRN returned")
             sys.exit(1)
@@ -4021,7 +3966,7 @@ WantedBy=default.target
     )
     say(f"            [dim]{token_path}, mode 0600[/dim]")
     say(f"    port    {DEFAULT_PORT}   [dim]robotd at {plan.ssh_dest or ''}{DEFAULT_SOCKET}[/dim]")
-    say(f"    deadman {DEFAULT_DEADMAN_MS} ms of client silence sends one robot.stop")
+    say(f"    deadman {DEFAULT_DEADMAN_MS} ms without a move sends one robot.stop")
     say("")
     say("  [dim]The token keeps a television out of your robot. It is not a security[/dim]")
     say("  [dim]boundary and it does not stop anybody who can read the same Wi-Fi.[/dim]")
@@ -4361,10 +4306,7 @@ def cmd_duck(args) -> int:
                     f"using {clamped:g} m/s.[/yellow]"
                 )
             elif requested is None:
-                say(
-                    f"  [dim]Faster, up to the envelope: "
-                    f"castor duck test --speed {max_vx:g}[/dim]"
-                )
+                say(f"  [dim]Faster, up to the envelope: castor duck test --speed {max_vx:g}[/dim]")
             if not confirm("Ready?", default=False):
                 say("  Cancelled.\n")
                 return 0
@@ -4409,11 +4351,15 @@ def cmd_duck(args) -> int:
         say("        [dim]from the SoC serial, which cannot be guessed.[/dim]")
         say("")
         say("        [dim]Ways to learn the address:[/dim]")
-        say("          [dim]duckctl ip[/dim]                 over Bluetooth, from a clone of "
-            "pollen-robotics/microduck")
+        say(
+            "          [dim]duckctl ip[/dim]                 over Bluetooth, from a clone of "
+            "pollen-robotics/microduck"
+        )
         say("          [dim]your router's client list[/dim]  look for radxa-zero3 or duck-*")
-        say("          [cyan]castor duck --deep[/cyan]        sweep this machine's ARP "
-            "neighbours and browse mDNS")
+        say(
+            "          [cyan]castor duck --deep[/cyan]        sweep this machine's ARP "
+            "neighbours and browse mDNS"
+        )
         say("")
         return 1
     say(f"        [green]found[/green] {cand.describe()}")
@@ -4665,8 +4611,10 @@ def _duck_plan_from_request(duck, request: str, say, agent: "dict | None" = None
         text = getattr(thought, "text", None) or str(thought)
     except Exception as exc:  # noqa: BLE001
         say(f"\n  [yellow]{provider_name} could not answer:[/yellow] {exc}")
-        say(f"  [dim]Sign in with:[/dim] castor login    [dim]or pick another:[/dim] "
-            f"castor duck do --brain ollama …")
+        say(
+            "  [dim]Sign in with:[/dim] castor login    [dim]or pick another:[/dim] "
+            "castor duck do --brain ollama …"
+        )
         say("  Name a routine instead: " + ", ".join(sorted(ROUTINES)) + "\n")
         return None
 
@@ -5817,12 +5765,14 @@ def _submit_incident_report_platatlas(args, log, pending=None) -> int:
         for obj in objects:
             print(_json.dumps(obj, indent=2, sort_keys=True))
         missing = " and ".join(
-            n for n, v in (("PLATATLAS_ORG_SLUG", org_slug), ("PLATATLAS_INGEST_KEY", ingest_key)) if not v
+            n
+            for n, v in (("PLATATLAS_ORG_SLUG", org_slug), ("PLATATLAS_INGEST_KEY", ingest_key))
+            if not v
         )
         sys.stderr.write(
             f"{label}: {missing} not set, so nothing was sent and nothing was stamped "
             f"as reported. The {len(objects)} signed object(s) above are the filing. To "
-            f"send them, POST one JSON object per line as {{\"event\": <object>}} to "
+            f'send them, POST one JSON object per line as {{"event": <object>}} to '
             f"https://<your-org>.platatlas.com/api/traces?source=rcan with "
             f"Authorization: Bearer <your ingest key> and "
             f"Content-Type: application/x-ndjson.\n"
@@ -6093,15 +6043,11 @@ def cmd_pause(args) -> None:
 
     home = _latch.robot_home(getattr(args, "home", None))
     if home is None:
-        print(
-            "\n  No robot home. Set ROBOT_HOME, or pass --home, or run `castor up`"
-            " first.\n"
-        )
+        print("\n  No robot home. Set ROBOT_HOME, or pass --home, or run `castor up` first.\n")
         raise SystemExit(2)
     reason = (getattr(args, "reason", "") or "").strip()
     if not reason:
-        print("\n  --reason is required. A pause nobody can explain reads as broken"
-              " hardware.\n")
+        print("\n  --reason is required. A pause nobody can explain reads as broken hardware.\n")
         raise SystemExit(2)
     principal = (getattr(args, "principal", "") or "").strip() or _current_operator()
     state = _latch.record_pause(principal=principal, reason=reason, home=home)
@@ -6143,10 +6089,7 @@ def cmd_resume(args) -> None:
 
     if before.estop_engaged:
         if not getattr(args, "clear_estop", False):
-            print(
-                f"\n  An e-stop is still latched (source="
-                f"{before.estop_source or 'unknown'})"
-            )
+            print(f"\n  An e-stop is still latched (source={before.estop_source or 'unknown'})")
             print(f"  Set by   {before.estop_principal or 'unknown'}")
             print(f"  At       {_latch._stamp(before.estop_at)}")
             print(f"  Because  {before.estop_reason or '(no reason recorded)'}")
@@ -9058,13 +9001,15 @@ def main() -> None:
     # castor register
     p_register = sub.add_parser(
         "register",
-        help="Register your robot with rcan.dev and get a globally unique RRN",
+        help="Register your robot with RRF and get a globally unique RRN",
         epilog="Example: castor register --config bob.rcan.yaml",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_register.add_argument("--config", default="robot.rcan.yaml", help="RCAN config file")
     p_register.add_argument(
-        "--api-key", default=None, help="rcan.dev API key (or set RCAN_API_KEY env var)"
+        "--api-key",
+        default=None,
+        help="Ignored: RRF registration is signed with the robot's keys (kept for old scripts)",
     )
     p_register.add_argument("--manufacturer", default=None, help="Override manufacturer slug")
     p_register.add_argument("--model", default=None, help="Override model slug")
@@ -10120,6 +10065,9 @@ def main() -> None:
         "source",
         help="URL or local file path to the plugin .py file",
     )
+
+    # castor dream — the user's own Dream Labs key (castor/dream_command.py)
+    __import__("castor.dream_command", fromlist=["add_parser"]).add_parser(sub)
 
     # castor duck — Pollen Microduck one-command setup
     p_duck = sub.add_parser(
@@ -11514,6 +11462,9 @@ def main() -> None:
         "flash": cmd_flash,
         "hub": cmd_hub,
         "duck": cmd_duck,
+        "dream": lambda _a: _exit_nonzero(
+            __import__("castor.dream_command", fromlist=["cmd_dream"]).cmd_dream(_a)
+        ),
         # castor bench ten-minutes — castor/bench/command.py owns the body.
         # main() discards a handler's return value, and a benchmark that failed
         # must not exit 0, so a non-zero code is raised rather than returned.

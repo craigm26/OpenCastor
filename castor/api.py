@@ -157,9 +157,7 @@ async def _safety_latch_resync_loop() -> None:
     while True:
         try:
             if _resync_safety_latch():
-                logger.warning(
-                    "safety hold reconciled from the latch file; see the audit row"
-                )
+                logger.warning("safety hold reconciled from the latch file; see the audit row")
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - a guard that dies is worse than a slow one
@@ -3234,7 +3232,7 @@ async def rcan_receive_message(request: Request):
     """Receive an inbound RCAN message from a remote robot (federation endpoint).
 
     Auth rules (RCAN v1.6 §2.6):
-      - DISCOVER (msg_type=1): unauthenticated — public peer-handshake; only
+      - DISCOVER (msg_type=9, RCAN §3.2): unauthenticated — public peer-handshake; only
         returns public capability info, no sensitive data exposed.
       - All other message types: require Bearer token OR ``RCAN-Signature``
         header; see ``_verify_rcan_or_token``.
@@ -3251,13 +3249,25 @@ async def rcan_receive_message(request: Request):
     if not data:
         return JSONResponse({"error": "empty body"}, status_code=400)
 
-    # Determine message type and source from either format
-    msg_type = data.get("type") or data.get("msg_type")
+    # Determine message type and source from either format.  resolve_type is
+    # the same decoder the router uses (RCANMessage.from_dict), so the auth
+    # exemption below and the dispatch can never disagree about the type.
+    from castor.rcan.message import MessageType, resolve_type
+
+    try:
+        resolved_type = resolve_type(data)
+    except KeyError:
+        resolved_type = None
+    msg_type = (
+        int(resolved_type)
+        if isinstance(resolved_type, MessageType)
+        else (data.get("type") or data.get("msg_type"))
+    )
     source = data.get("source") or data.get("source_ruri", "unknown")
 
-    # DISCOVER (msg_type=1) is a public peer-handshake — allow unauthenticated.
+    # DISCOVER (spec §3.2: 9) is a public peer-handshake — allow unauthenticated.
     # All other message types require Bearer or RCAN-Signature auth.
-    if msg_type != 1:
+    if resolved_type is not MessageType.DISCOVER:
         try:
             await _verify_rcan_or_token(request)
         except HTTPException as exc:
@@ -3283,8 +3293,8 @@ async def rcan_receive_message(request: Request):
     # Lightweight ack when router not available (e.g. API started standalone)
     response_payload: dict = {"status": "received", "type": msg_type, "source": source}
 
-    # MessageType.DISCOVER = 1 — respond with capabilities
-    if msg_type == 1:
+    # DISCOVER: respond with capabilities
+    if resolved_type is MessageType.DISCOVER:
         cfg = state.config or {}
         response_payload["capabilities"] = cfg.get(
             "capabilities", ["status", "teleop", "safety", "registry"]
@@ -3321,8 +3331,8 @@ async def rcan_receive_message(request: Request):
             "rcan_version": "3.0",
         }
 
-    # MessageType.STATUS = 2 — respond with robot info
-    elif msg_type == 2:
+    # STATUS: respond with robot info
+    elif resolved_type is MessageType.STATUS:
         cfg = state.config or {}
         response_payload["robot_name"] = cfg.get("robot_name", "opencastor")
         response_payload["version"] = _castor_pkg.__version__
@@ -3341,7 +3351,7 @@ async def rcan_message_endpoint(request: Request):
 
     Accepts two formats:
       - **RCAN v1.2 spec format** (rcan-py SDK): ``{"rcan": "1.2", "cmd": ..., "target": "rcan://...", ...}``
-      - **OpenCastor internal format**: ``{"msg_type": 3, "source": ..., ...}``
+      - **OpenCastor internal format**: ``{"type": 1, "source": ..., ...}`` (1 = COMMAND)
 
     Spec-format messages are bridged to OpenCastor's router transparently.
     """
@@ -6481,7 +6491,7 @@ def _rate_limit_http_error(reason: str, principal: str, action_type: str) -> HTT
             "action": action_type,
             "hint": (
                 "A matching row is in /var/log/safety: POST /api/fs/read with "
-                "{\"path\": \"/var/log/safety\"} (that read is itself paced, so "
+                '{"path": "/var/log/safety"} (that read is itself paced, so '
                 "wait out the window first). "
                 "reason=rate_limit_unavailable means the cap could not run and refused; "
                 "reason=role_rate_limited means this principal asked for too much. "
@@ -7273,6 +7283,11 @@ async def on_startup():
             from castor.main import Camera, Speaker
 
             state.driver = get_driver(state.config)
+            # A refused motor command must stop the wheels as well as /dev/motor: the safety
+            # layer calls this driver's stop() when it refuses one (SafetyLayer.add_motor_halt).
+            # Otherwise /api/action answers 422 while the last accepted move keeps running.
+            if state.driver is not None and state.fs is not None:
+                state.fs.safety.add_motor_halt(state.driver.stop)
 
             # Initialize camera + speaker for live frames and TTS
             from castor.main import set_shared_camera, set_shared_speaker
@@ -7681,9 +7696,7 @@ async def fleet_command(ruri: str, body: _FleetCommandRequest, request: Request)
 async def fleet_status(
     ruri: str,
     request: Request,
-    peer_token: Optional[str] = Query(
-        None, description="The peer robot's own bearer token."
-    ),
+    peer_token: Optional[str] = Query(None, description="The peer robot's own bearer token."),
     x_peer_token: Optional[str] = Header(None),
 ):
     """Proxy a status request to a remote robot identified by RURI.
@@ -10795,6 +10808,11 @@ async def on_shutdown():
     set_shared_speaker(None)
 
     if state.driver:
+        if state.fs is not None:
+            try:
+                state.fs.safety.remove_motor_halt(state.driver.stop)
+            except Exception as _rm_exc:  # noqa: BLE001 - shutting down regardless
+                logger.debug("Could not unregister the driver's motor halt: %s", _rm_exc)
         state.driver.close()
     if hasattr(state, "speaker") and state.speaker:
         state.speaker.close()
@@ -11775,7 +11793,7 @@ async def rcan_spec_endpoint():
     try:
         from castor.rcan.message import RCAN_SPEC_VERSION, MessageType
 
-        msg_types = {m.name: m.value for m in MessageType}
+        msg_types = {name: int(m) for name, m in MessageType.__members__.items()}
         rcan_ver = RCAN_SPEC_VERSION
     except Exception:
         msg_types = {}

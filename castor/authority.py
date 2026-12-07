@@ -172,8 +172,7 @@ class AuthorityRequestExpiredError(AuthorityError):
 class AuthorityRateLimitedError(AuthorityError):
     def __init__(self, authority_id: str, window_s: int):
         super().__init__(
-            f"Authority '{authority_id}' has already made a request in the last "
-            f"{window_s} seconds",
+            f"Authority '{authority_id}' has already made a request in the last {window_s} seconds",
             code="AUTHORITY_RATE_LIMITED",
         )
 
@@ -244,7 +243,7 @@ class AuditDataExporter:
         }
 
     def _export_transparency_records(self) -> tuple[list[dict], dict]:
-        """Export TRANSPARENCY (type 18) log entries plus an explicit note.
+        """Export TRANSPARENCY (type 16) log entries plus an explicit note.
 
         There is no transparency-record reader in the runtime today. Rather
         than import a function that does not exist and hand back a silent

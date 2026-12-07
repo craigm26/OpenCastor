@@ -2033,20 +2033,20 @@ def _verify_telegram_token(token):
 
 def _offer_rcan_registration(rcan_data: dict, robot_name: str, config_filename: str) -> str | None:
     """
-    Offer to register the robot with rcan.dev during wizard setup.
+    Offer to register the robot at robotregistryfoundation.org during wizard setup.
 
-    Attempts programmatic registration if an API key is available.
-    Falls back to showing the manual registration URL with pre-filled
-    query parameters. Never blocks wizard completion.
+    Registers with a body signed by the robot's own keys (no API key). Falls
+    back to showing the manual registration URL with pre-filled query
+    parameters. Never blocks wizard completion.
 
     Returns the RRN string (e.g. ``"RRN-000000000042"``) on success, or None.
     """
     print(f"\n{Colors.HEADER}--- RCAN REGISTRY ---{Colors.ENDC}")
-    print("  Get a globally unique Robot ID (RRN) for your robot at rcan.dev.")
+    print("  Get a globally unique Robot ID (RRN) for your robot from RRF.")
     print("  Free. Takes 30 seconds. Gives your robot a verifiable identity.\n")
 
     try:
-        ans = input_default("Register this robot with rcan.dev now?", "Y").strip().lower()
+        ans = input_default("Register this robot with RRF now?", "Y").strip().lower()
     except (EOFError, KeyboardInterrupt):
         return None
 
@@ -2068,80 +2068,48 @@ def _offer_rcan_registration(rcan_data: dict, robot_name: str, config_filename: 
         meta.get("robot_uuid", "")[:8] or meta.get("device_id") or f"unit-{robot_name.lower()[:6]}"
     )
 
-    # Check for existing API key
-    api_key = os.environ.get("RCAN_API_KEY") or os.environ.get("OPENCASTOR_RCAN_KEY") or ""
-
-    if not api_key:
-        print(
-            f"\n  {Colors.BLUE}[rcan.dev]{Colors.ENDC} No RCAN API key found.\n"
-            f"  To register programmatically, get a free key at: "
-            f"{Colors.BLUE}https://rcan.dev/register{Colors.ENDC}\n"
-        )
-        try:
-            key_input = input(
-                "  Paste API key (or press Enter to register manually via browser): "
-            ).strip()
-        except (EOFError, KeyboardInterrupt):
-            key_input = ""
-
-        if key_input:
-            api_key = key_input
-            _write_env_var("RCAN_API_KEY", api_key)
-            print(f"  {Colors.GREEN}✓{Colors.ENDC} API key saved.\n")
-
-    if api_key:
-        return _programmatic_register(
-            api_key=api_key,
-            manufacturer=manufacturer,
-            model=model,
-            version=version,
-            device_id=device_id,
-            meta=meta,
-            robot_name=robot_name,
-        )
-    else:
-        _print_manual_registration_url(rcan_data, robot_name, manufacturer, model, version)
-        return None
+    # RRF registration is signed with the robot's own keys (rcan>=3.8): no API key.
+    return _programmatic_register(
+        manufacturer=manufacturer,
+        model=model,
+        version=version,
+        device_id=device_id,
+        meta=meta,
+        robot_name=robot_name,
+    )
 
 
 def _programmatic_register(
-    api_key: str,
     manufacturer: str,
     model: str,
     version: str,
     device_id: str,
     meta: dict,
     robot_name: str,
+    api_key: str = "",
 ) -> str | None:
-    """Attempt to register via the rcan.dev API. Returns RRN or None."""
-    print(f"  {Colors.BLUE}[rcan.dev]{Colors.ENDC} Registering robot...", end=" ", flush=True)
+    """Register at robotregistryfoundation.org. Returns the RRN or None.
+
+    ``api_key`` is accepted for old callers and ignored: since rcan 3.8 the
+    registration is signed with the robot's identity (``castor.rcan3.identity``).
+    """
+    print(f"  {Colors.BLUE}[RRF]{Colors.ENDC} Registering robot...", end=" ", flush=True)
     try:
-        import asyncio
+        from castor.rcan3.registration import register_with_rrf
 
-        from rcan.registry import RegistryClient
-
-        async def _do_register():
-            async with RegistryClient(api_key=api_key) as client:
-                return await client.register(
-                    manufacturer=manufacturer,
-                    model=model,
-                    version=version,
-                    device_id=device_id,
-                    metadata={
-                        "robot_name": robot_name,
-                        "description": meta.get("description", ""),
-                        "rcan_version": "3.0",
-                        "opencastor": True,
-                    },
-                )
-
-        result = asyncio.run(_do_register())
+        result = register_with_rrf(
+            name=robot_name or device_id,
+            manufacturer=manufacturer,
+            model=model,
+            firmware_version=version,
+        )
         rrn = result.get("rrn", "")
         if rrn:
             print(f"{Colors.GREEN}✓{Colors.ENDC}")
             print(f"\n  {Colors.GREEN}✅ Robot registered!{Colors.ENDC}")
             print(f"  {Colors.BOLD}RRN:{Colors.ENDC}  {rrn}")
-            print(f"  {Colors.BOLD}URI:{Colors.ENDC}  {result.get('uri', '')}")
+            if result.get("uri"):
+                print(f"  {Colors.BOLD}URI:{Colors.ENDC}  {result['uri']}")
             print(
                 f"  {Colors.BOLD}View:{Colors.ENDC} "
                 f"{Colors.BLUE}https://robotregistryfoundation.org/registry/{rrn}{Colors.ENDC}\n"
