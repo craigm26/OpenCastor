@@ -1525,7 +1525,7 @@ class ConformanceChecker:
             category="rcan_v15",
             status="warn",
             detail="Message signing not configured (RCAN v1.5 §7.2 SHOULD for production robots)",
-            fix="Add security.signing.enabled: true with algorithm: Ed25519",
+            fix="Add security.signing.enabled: true with algorithm: pqc-hybrid-v1",
         )
 
     def _v15_offline_mode(self) -> ConformanceResult:

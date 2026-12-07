@@ -114,14 +114,40 @@ def test_verify_rejects_garbled_signature():
     assert not verify_robot_message(kp.ed25519_public, kp.ml_dsa_public, b"hello", "notbase64!!!")
 
 
-def test_sign_envelope_structure():
+def test_sign_writes_the_spec_combined_string():
+    """pqc-hybrid-v1.<ed25519 b64url>.<ml-dsa b64url>, as rcan-spec and the gateway write."""
+    from castor.crypto.hybrid import decode_hybrid
+
     kp = generate_robot_keypair()
     sig = sign_robot_message(kp, b"test")
-    padded = sig + "=" * (-len(sig) % 4)
-    envelope = json.loads(urlsafe_b64decode(padded))
-    assert envelope["profile"] == "pqc-hybrid-v1"
-    assert "ed25519" in envelope
-    assert "ml_dsa_65" in envelope
+    assert sig.startswith("pqc-hybrid-v1.")
+    halves = decode_hybrid(sig)
+    assert halves is not None
+    assert len(halves[0]) == 64 and len(halves[1]) == 3309
+
+
+def test_verify_still_accepts_the_older_json_envelope():
+    """Signatures written before the spec string (base64url JSON envelope) still verify,
+    and still need both halves."""
+    from base64 import urlsafe_b64encode as enc
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dilithium_py.ml_dsa import ML_DSA_65
+
+    kp = generate_robot_keypair()
+    msg = b"older envelope"
+    ed = Ed25519PrivateKey.from_private_bytes(kp.ed25519_private).sign(msg)
+    ml = ML_DSA_65.sign(kp.ml_dsa_private, msg)
+
+    def envelope(ed_sig: bytes, ml_sig: bytes) -> str:
+        body = {"profile": "pqc-hybrid-v1", "ed25519": enc(ed_sig).decode(),
+                "ml_dsa_65": enc(ml_sig).decode()}
+        return enc(json.dumps(body).encode()).decode()
+
+    assert verify_robot_message(kp.ed25519_public, kp.ml_dsa_public, msg, envelope(ed, ml))
+    assert not verify_robot_message(
+        kp.ed25519_public, kp.ml_dsa_public, msg, envelope(ed, bytes(len(ml)))
+    )
 
 
 def test_sign_is_deterministic_in_structure_not_value():

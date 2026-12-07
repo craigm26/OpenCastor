@@ -474,11 +474,9 @@ def cmd_capability(args) -> int:
 
     home = _P(args.home).expanduser()
     path = _P(args.manifest).expanduser() if args.manifest else home / "ROBOT.md"
-    key_file = (
-        _P(args.key_file).expanduser()
-        if args.key_file
-        else home / "keys" / "manifest-ed25519-private.pem"
-    )
+    from castor.up import manifest_key_path
+
+    key_file = _P(args.key_file).expanduser() if args.key_file else manifest_key_path(home)
 
     if args.cap_action == "list":
         for name in manifest.capabilities(path):
@@ -513,6 +511,16 @@ def cmd_capability(args) -> int:
     return 0
 
 
+def _ml_dsa_pub_from_file(path) -> bytes:
+    """A raw ML-DSA-65 public key from a file: raw 1952 bytes, or base64 text."""
+    import base64 as _b64
+
+    raw = path.read_bytes()
+    if len(raw) == 1952:
+        return raw
+    return _b64.b64decode(raw.strip(), validate=True)
+
+
 def cmd_manifest(args) -> int:
     """castor manifest — re-sign or verify a ROBOT.md."""
     from pathlib import Path as _P
@@ -531,15 +539,34 @@ def cmd_manifest(args) -> int:
         if not pub_file.is_file():
             print(f"error: verify key not found at {pub_file}", file=sys.stderr)
             return 1
-        ok, why = manifest.verify(path, pub_pem=pub_file.read_bytes())
+        from castor.rrf_stub import pq_fields
+
+        kid_on_file = manifest.Manifest.load(path).kid
+        ml_dsa_pub = None
+        if args.ml_dsa_pub_file:
+            ml_dsa_pub = _ml_dsa_pub_from_file(_P(args.ml_dsa_pub_file).expanduser())
+        elif not args.pub_file and kid_on_file:
+            try:
+                fields = pq_fields(home / "keys" / "rrf", kid_on_file)
+            except ValueError as exc:
+                print(f"FAILED {exc}")
+                return 1
+            if fields:
+                import base64 as _b64
+
+                ml_dsa_pub = _b64.b64decode(fields["pq_public_key_b64"])
+        ok, why = manifest.verify(
+            path,
+            pub_pem=pub_file.read_bytes(),
+            ml_dsa_pub=ml_dsa_pub,
+            require_pq=bool(args.require_pq),
+        )
         print(("VERIFIED " if ok else "FAILED ") + why)
         return 0 if ok else 1
 
-    key_file = (
-        _P(args.key_file).expanduser()
-        if args.key_file
-        else home / "keys" / "manifest-ed25519-private.pem"
-    )
+    from castor.up import manifest_key_path
+
+    key_file = _P(args.key_file).expanduser() if args.key_file else manifest_key_path(home)
     kid = args.kid or manifest.Manifest.load(path).kid
     if kid is None:
         print(
@@ -4643,7 +4670,8 @@ def _exit_nonzero(code: int) -> int:
 def cmd_pair(args) -> int:
     """castor pair — print the iOS app's pairing QR + wire gateway attestation.
 
-    Generates an Ed25519 attestation identity, wires it into the gateway's env
+    Generates (or reuses) the gateway attestation identity (pqc-hybrid-v1 when the
+    installed gateway reads hybrid key files), wires it into the gateway's env
     config (ROBOT_MD_ATTESTATION_KEY_FILE + _KID so /v1/invoke returns signed
     receipts), and prints a scannable QR carrying
     {v, gateway_url, bearer, manifest_path, rrn, estop_url?, capability_surface?}.
@@ -4751,11 +4779,15 @@ def cmd_pair(args) -> int:
         console_url = None
 
     # Where the attestation key + env config land.
-    key_file = (
-        Path(args.key_file).expanduser()
-        if args.key_file
-        else Path.home() / ".config" / "opencastor" / "attestation" / "gateway-attestation.pem"
-    )
+    if args.key_file:
+        key_file = Path(args.key_file).expanduser()
+    else:
+        from castor.crypto.hybrid import pick_key_file
+
+        attest_dir = Path.home() / ".config" / "opencastor" / "attestation"
+        key_file = pick_key_file(
+            attest_dir / "gateway-attestation.json", attest_dir / "gateway-attestation.pem"
+        )
     env_file = (
         Path(args.env_file).expanduser()
         if args.env_file
@@ -4815,6 +4847,10 @@ def cmd_pair(args) -> int:
     print("Gateway attestation wired:")
     print(f"  key file : {result.identity.key_file}")
     print(f"  kid      : {result.identity.kid}")
+    if result.identity.pq_kid:
+        print(f"  pq_kid   : {result.identity.pq_kid}  (pqc-hybrid-v1: ML-DSA-65 and Ed25519)")
+    else:
+        print("  signing  : Ed25519 only (classical signature only)")
     print(f"  env file : {result.env_file}")
     print()
     print("Start (or restart) the gateway with attestation enabled:")
@@ -6718,6 +6754,13 @@ def cmd_keygen(args) -> None:
     import os
     from pathlib import Path as _Path
 
+    if getattr(args, "add_pq", None):
+        _keygen_add_pq(args)
+        return
+    if getattr(args, "hybrid", False):
+        _keygen_hybrid(args)
+        return
+
     do_ed = not args.pq or args.both
     do_pq = args.pq or args.both
 
@@ -6766,12 +6809,74 @@ def cmd_keygen(args) -> None:
                 pub_path = pq_key_path.with_suffix(".pub")
                 pq_kp.save_public(str(pub_path))
                 print("✓ ML-DSA-65 key generated (FIPS 204, RCAN v2.2)")
-                print(f"  private: {pq_key_path}  ({len(pq_kp._secret_key or b'')} bytes)")
+                pq_priv = (
+                    getattr(pq_kp, "private", None)
+                    or getattr(pq_kp, "_seed", None)
+                    or getattr(pq_kp, "_secret_key", None)
+                    or b""
+                )
+                print(f"  private: {pq_key_path}  ({len(pq_priv)} bytes)")
                 print(f"  public:  {pub_path}  ({len(pq_kp.public_key)} bytes)")
                 print(f"  key_id:  {pq_kp.key_id}")
                 print("  ⚠  Store this key securely — it will sign firmware manifests")
             except ImportError:
                 print("✗ ML-DSA keygen requires: pip install dilithium-py")
+
+
+def _print_hybrid_public(signer, key_path) -> None:
+    import base64 as _b64
+
+    print(f"  private: {key_path}  (0600)")
+    print(f"  pq_kid:  {signer.pq_kid}")
+    print(f"  ed25519_pub_b64: {_b64.b64encode(signer.ed25519_public).decode()}")
+    print("  Publish both public keys and the pq_kid wherever this key's kid resolves")
+    print("  (RRF /v2/keys, the RRF stub's <kid>.pem + <kid>.ml-dsa-65.pub).")
+
+
+def _keygen_hybrid(args) -> None:
+    """castor keygen --hybrid --out PATH: a NEW pqc-hybrid-v1 key file."""
+    from pathlib import Path as _Path
+
+    from castor.crypto.hybrid import generate_key_file
+
+    if not args.out:
+        print("✗ --hybrid needs --out PATH (a new key file; never overwritten)")
+        raise SystemExit(2)
+    out = _Path(args.out).expanduser()
+    try:
+        signer = generate_key_file(out)
+    except FileExistsError:
+        print(f"✗ {out} exists; not overwritten")
+        raise SystemExit(2) from None
+    print("✓ pqc-hybrid-v1 key generated (ML-DSA-65, FIPS 204, and Ed25519)")
+    _print_hybrid_public(signer, out)
+
+
+def _keygen_add_pq(args) -> None:
+    """castor keygen --add-pq KEY.pem --out KEY.json: keep the Ed25519 key, add ML-DSA-65.
+
+    The Ed25519 half (and so the kid and every record it already signed) stays;
+    the PEM is only read. Point the gateway / castor at the new file once its
+    ML-DSA-65 public key is published where the kid resolves.
+    """
+    from pathlib import Path as _Path
+
+    from castor.crypto.hybrid import add_ml_dsa_to_pem
+
+    if not args.out:
+        print("✗ --add-pq needs --out PATH (the new hybrid key file)")
+        raise SystemExit(2)
+    out = _Path(args.out).expanduser()
+    try:
+        signer = add_ml_dsa_to_pem(_Path(args.add_pq).expanduser(), out)
+    except FileExistsError:
+        print(f"✗ {out} exists; not overwritten")
+        raise SystemExit(2) from None
+    except ValueError as exc:
+        print(f"✗ {exc}")
+        raise SystemExit(2) from None
+    print("✓ ML-DSA-65 half added; Ed25519 key unchanged (pqc-hybrid-v1)")
+    _print_hybrid_public(signer, out)
 
 
 def cmd_delegation(args) -> None:
@@ -8596,7 +8701,10 @@ def main() -> None:
             "  castor keygen                 # generate Ed25519 signing key\n"
             "  castor keygen --pq            # generate ML-DSA-65 PQ key (FIPS 204)\n"
             "  castor keygen --both          # generate both Ed25519 + ML-DSA-65\n"
-            "  castor keygen --pq --out /path/to/pq.key"
+            "  castor keygen --pq --out /path/to/pq.key\n"
+            "  castor keygen --hybrid --out keys/attestation-signing.json\n"
+            "  castor keygen --add-pq keys/manifest-ed25519-private.pem \\\n"
+            "                --out keys/manifest-signing.json"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -8614,6 +8722,18 @@ def main() -> None:
         "--out",
         default=None,
         help="Output path for the key (default: ~/.opencastor/[pq_]signing_key.pem/.key)",
+    )
+    p_keygen.add_argument(
+        "--hybrid",
+        action="store_true",
+        help="Write a new pqc-hybrid-v1 key file (Ed25519 + ML-DSA-65 seed) at --out",
+    )
+    p_keygen.add_argument(
+        "--add-pq",
+        default=None,
+        metavar="PEM",
+        help="Read an Ed25519 PEM key and write a pqc-hybrid-v1 key file at --out that "
+        "keeps it and adds a new ML-DSA-65 key (the PEM is not changed)",
     )
     p_keygen.add_argument(
         "--force",
@@ -10986,7 +11106,8 @@ def main() -> None:
     p_cap.add_argument(
         "--key-file",
         default=None,
-        help="Manifest signing key (default <home>/keys/manifest-ed25519-private.pem)",
+        help="Manifest signing key (default <home>/keys/manifest-signing.json, or the "
+        "older manifest-ed25519-private.pem when that is what the robot has)",
     )
     p_cap.add_argument(
         "--kid", default=None, help="Signing kid (default: the one already in the footer)"
@@ -11008,6 +11129,19 @@ def main() -> None:
     p_manifest.add_argument("--kid", default=None)
     p_manifest.add_argument(
         "--pub-file", default=None, help="Verify key PEM (default <home>/keys/rrf/<kid>.pem)"
+    )
+    p_manifest.add_argument(
+        "--ml-dsa-pub-file",
+        default=None,
+        help="The signer's ML-DSA-65 public key (raw or base64; default "
+        "<home>/keys/rrf/<kid>.ml-dsa-65.pub when --pub-file is not given). When the "
+        "signer has one, a v=2 (Ed25519-only) footer is refused (no downgrade)",
+    )
+    p_manifest.add_argument(
+        "--require-pq",
+        action="store_true",
+        help="Refuse a classical (Ed25519-only, v=2) footer: require pqc-hybrid-v1 "
+        "(ML-DSA-65 and Ed25519, both must verify)",
     )
 
     p_discovery = sub.add_parser(
@@ -11125,8 +11259,9 @@ def main() -> None:
     p_pair.add_argument(
         "--key-file",
         default=None,
-        help="Where to write the Ed25519 attestation key "
-        "(default: ~/.config/opencastor/attestation/gateway-attestation.pem)",
+        help="Where to write the attestation key (default: "
+        "~/.config/opencastor/attestation/gateway-attestation.json, a pqc-hybrid-v1 key; "
+        "an existing gateway-attestation.pem there is reused)",
     )
     p_pair.add_argument(
         "--env-file",

@@ -43,7 +43,7 @@ def test_manifest_provenance_accepts_signed_good() -> None:
     result = verify_manifest(FIXTURES / "signed-good.md", resolver=_resolver_from_fixtures())
     assert isinstance(result, ManifestProvenanceResult)
     assert result.accepted is True
-    assert result.reason == "ok"
+    assert result.reason.startswith("ok")
     assert result.kid is not None
 
 
