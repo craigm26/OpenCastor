@@ -6809,7 +6809,13 @@ def cmd_keygen(args) -> None:
                 pub_path = pq_key_path.with_suffix(".pub")
                 pq_kp.save_public(str(pub_path))
                 print("✓ ML-DSA-65 key generated (FIPS 204, RCAN v2.2)")
-                print(f"  private: {pq_key_path}  ({len(pq_kp._secret_key or b'')} bytes)")
+                pq_priv = (
+                    getattr(pq_kp, "private", None)
+                    or getattr(pq_kp, "_seed", None)
+                    or getattr(pq_kp, "_secret_key", None)
+                    or b""
+                )
+                print(f"  private: {pq_key_path}  ({len(pq_priv)} bytes)")
                 print(f"  public:  {pub_path}  ({len(pq_kp.public_key)} bytes)")
                 print(f"  key_id:  {pq_kp.key_id}")
                 print("  ⚠  Store this key securely — it will sign firmware manifests")

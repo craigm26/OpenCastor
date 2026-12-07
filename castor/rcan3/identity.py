@@ -122,9 +122,11 @@ def load_or_generate_identity(keydir: Path | None = None) -> CastorIdentity:
 
 
 def _keypair_to_priv_jwk(kp: MlDsaKeyPair) -> dict[str, Any]:
-    """Dump private-key bytes alongside pub-key JWK for re-loading."""
+    """Dump private-key bytes (32-byte FIPS 204 seed or legacy expanded key) alongside pub-key JWK."""
     pub = encode_public_key_jwk(kp)
-    secret = kp._secret_key  # noqa: SLF001 — accessing private field intentionally
+    secret = (
+        getattr(kp, "seed", None) or getattr(kp, "_seed", None) or kp._secret_key  # noqa: SLF001 — legacy dilithium-py expanded secret key
+    )
     if secret is None:
         raise ValueError("keypair has no private key — cannot persist")
     return {
@@ -134,11 +136,20 @@ def _keypair_to_priv_jwk(kp: MlDsaKeyPair) -> dict[str, Any]:
 
 
 def _jwk_to_keypair(pub: dict[str, Any], priv: dict[str, Any]) -> MlDsaKeyPair:
-    """Reconstruct an MlDsaKeyPair from saved JWK blobs."""
+    """Reconstruct an MlDsaKeyPair from saved JWK blobs (seed or legacy expanded key)."""
     if "d" not in priv:
         raise ValueError("private JWK missing 'd' field")
     pub_kp = decode_public_key_jwk(pub)
     secret_bytes = _b64url_to_bytes(priv["d"])
+    if len(secret_bytes) == 32 and hasattr(MlDsaKeyPair, "from_seed"):
+        kp = MlDsaKeyPair.from_seed(secret_bytes)
+        if kp.public_key_bytes != pub_kp.public_key_bytes:
+            raise ValueError("saved ML-DSA-65 seed does not match public JWK")
+        return MlDsaKeyPair(
+            key_id=pub_kp.key_id,
+            public_key_bytes=pub_kp.public_key_bytes,
+            _seed=secret_bytes,
+        )
     return MlDsaKeyPair(
         key_id=pub_kp.key_id,
         public_key_bytes=pub_kp.public_key_bytes,

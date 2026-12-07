@@ -122,10 +122,15 @@ class MessageSigner:
         """
         if self._pq_key_pair is None:
             return None
-        key = getattr(self._pq_key_pair, "_secret_key", None)
+        key = (
+            getattr(self._pq_key_pair, "private", None)
+            or getattr(self._pq_key_pair, "seed", None)
+            or getattr(self._pq_key_pair, "_seed", None)
+            or getattr(self._pq_key_pair, "_secret_key", None)
+        )
         if key is None:
             logger.warning(
-                "secret_key_bytes: MLDSAKeyPair has no _secret_key attribute — "
+                "secret_key_bytes: MLDSAKeyPair has no private/seed/_secret_key attribute — "
                 "watermarking will be disabled. Check rcan-py version."
             )
         return key
