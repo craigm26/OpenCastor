@@ -124,11 +124,11 @@ check_python_version() {
   local major minor
   major="${ver%%.*}"
   minor="${ver#*.}"
-  [ "$major" -eq 3 ] && [ "$minor" -ge 10 ] && [ "$minor" -lt 13 ]
+  [ "$major" -eq 3 ] && [ "$minor" -ge 10 ] && [ "$minor" -lt 14 ]
 }
 
 find_python() {
-  for py in python3.12 python3.11 python3.10 python3; do
+  for py in python3.13 python3.12 python3.11 python3.10 python3; do
     if check_python_version "$py"; then
       echo "$py"
       return 0
@@ -220,8 +220,8 @@ esac
 
 # ── Verify Python ─────────────────────────────────────
 PYTHON=$(find_python) || {
-  err "A compatible Python version (3.10 - 3.12) is required but not found."
-  err "Install Python 3.10, 3.11, or 3.12 and re-run this script."
+  err "A compatible Python version (3.10 - 3.13) is required but not found."
+  err "Install Python 3.10, 3.11, 3.12, or 3.13 and re-run this script."
   exit 1
 }
 ok "Using $PYTHON ($($PYTHON --version 2>&1))"
