@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # OpenCastor Post-Install Verification (Windows)
 
 $pass = 0; $fail = 0
@@ -16,8 +16,11 @@ function Test-Check($name, [scriptblock]$test) {
 
 Write-Host "`nOpenCastor Install Check`n========================"
 
-$py = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" }
+$env:PYTHONUTF8 = "1"
+$venvPy = Join-Path (Get-Location) "venv\Scripts\python.exe"
+$py = if (Test-Path $venvPy) { $venvPy }
       elseif (Get-Command python -ErrorAction SilentlyContinue) { "python" }
+      elseif (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" }
       else { $null }
 
 Test-Check "Python found" { if (-not $py) { throw "missing" } }

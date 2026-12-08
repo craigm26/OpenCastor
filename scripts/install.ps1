@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     OpenCastor Windows 11 Installer
@@ -120,9 +120,9 @@ Set-Location $InstallDir
 Write-Step "[4/5] Setting up Python environment..."
 if (-not $DryRun) {
     & $python -m venv venv
-    & .\venv\Scripts\Activate.ps1
-    & $python -m pip install --quiet --upgrade pip
-    & $python -m pip install --quiet -e ".[core]"
+    $venvPython = Join-Path $InstallDir "venv\Scripts\python.exe"
+    & $venvPython -m pip install --quiet --upgrade pip
+    & $venvPython -m pip install --quiet -e ".[core]"
     Write-Ok "Python packages installed"
 } else {
     Write-Host "[DRY-RUN] Would create venv and install packages"
